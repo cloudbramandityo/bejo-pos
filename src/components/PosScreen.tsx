@@ -47,7 +47,7 @@ import {
   updateStoredSpkOrder
 } from '../utils/storage';
 import { salesWriteNotice, type SalesSaveOutcome } from '../utils/salesTransactionStore';
-import { clearOpenAccountConfigForCustomer, groupOpenAccountOrders, OpenAccountCustomerGroup } from '../utils/openAccountStorage';
+import { clearOpenAccountConfigForCustomer, groupOpenAccountOrders, OpenAccountCustomerGroup, subscribeOpenAccountChanges } from '../utils/openAccountStorage';
 import { SpkPickerModal } from './modals/SpkPickerModal';
 import {
   formatRupiah,
@@ -246,10 +246,12 @@ export const PosScreen: React.FC<PosScreenProps> = ({
     return spkOrdersList.filter((o) => o.status === 'SIAP_AMBIL').length;
   }, [spkOrdersList]);
 
+  const [openAccountVersion, setOpenAccountVersion] = useState(0);
+  useEffect(() => subscribeOpenAccountChanges(() => setOpenAccountVersion((value) => value + 1)), []);
   const openAccountGroups = useMemo(() => {
     const oaOrders = spkOrdersList.filter((o) => o.status === 'OPEN_ACCOUNT' || o.isOpenAccount);
     return groupOpenAccountOrders(oaOrders);
-  }, [spkOrdersList]);
+  }, [spkOrdersList, openAccountVersion]);
 
   // Handle Loading SPK Order into POS Cart (Mendukung Lebih dari 1 SPK)
   const handleLoadSpkToCart = (order: SpkOrder, options?: { skipAutoFill?: boolean }) => {

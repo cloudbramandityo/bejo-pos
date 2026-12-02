@@ -15,6 +15,7 @@
  */
 import { getPB, subscribeRealtime } from '../lib/pocketbase';
 import type { RecordModel, RecordService } from 'pocketbase';
+import { ClientResponseError } from 'pocketbase';
 import {
   Product,
   Customer,
@@ -52,6 +53,9 @@ import {
 import type { ReconciliationRun } from '../types/reconciliation';
 import type { EntityRegistry } from '../utils/entityRegistry';
 import type { AccountChart } from '../utils/accountChart';
+import type { FinancialSettings } from '../utils/financialStorage';
+import type { OpenAccountCustomerConfig } from '../utils/openAccountStorage';
+import type { BejoAiSettings } from '../utils/storage';
 import { normalizeJournalEntries, type JournalEntry } from '../utils/ledgerMath';
 import {
   StoreInfo,
@@ -63,6 +67,8 @@ import {
   DEFAULT_SPK_ORDERS
 } from '../utils/storage';
 import { sanitizeForDb } from '../utils/dbSanitize';
+import { fixedAssetFromRecord, sortFixedAssets, type FixedAsset } from '../utils/fixedAssets';
+import { restoreFixedAssetToServer } from '../utils/fixedAssetClient';
 import {
   DATA_MIRROR_FIELD,
   LEGACY_ID_FIELD,
@@ -71,6 +77,9 @@ import {
   toStoredDocId
 } from '../utils/appRecordId';
 import { parseReceiptId } from '../utils/formatters';
+import { readPendingWrites, persistPendingWrites, planPendingWrite, projectPendingCollection, projectPendingRecord, type PendingWrite } from '../utils/pendingWrites';
+import { createRealtimeRefresh } from '../utils/realtimeRefresh';
+import { CloudWriteFailure, observeCloudWrite } from '../utils/writeOutcome';
 import { saleSignature, receiptKeyOf } from '../utils/salesReceiptReconciliation';
 import {
   INITIAL_CATEGORIES,
@@ -206,6 +215,8 @@ async function performAuth(): Promise<void> {
     // Kanal realtime dibuat setelah sesi ada; bangunkan yang masih tertidur.
     reviveAllChannels();
     void flushOutbox();
+    void seedDatabaseIfEmpty().catch((error: unknown) =>
+      console.error('[PocketBase] Data awal belum disiapkan:', error));
     emitSyncStatus();
   } catch (err) {
     isCloudUnavailable = true;
@@ -308,6 +319,8 @@ export interface BackendErrorInfo {
 }
 
 function isNetworkError(err: any): boolean {
+  if (err instanceof CloudWriteFailure) return isNetworkError(err.cause);
+  if (err instanceof ClientResponseError && err.status === 0 && !err.isAbort) return true;
   const msg = String(err?.message || err || '').toLowerCase();
   return (
     msg.includes('failed to fetch') ||
@@ -340,13 +353,10 @@ export function handleBackendError(
               source: 'POCKETBASE',
               title: 'Server Terputus (Mode Lokal Aktif)',
               message:
-                'Server sedang tidak bisa dihubungi. Data tetap aman dan aplikasi berjalan penuh dalam Mode Lokal. Perubahan disimpan di perangkat ini dan dikirim ke server begitu koneksi kembali.',
+                'Server belum dapat dihubungi. Periksa pemberitahuan simpan untuk mengetahui apakah perubahan masuk antrean.',
               code: 'ERR_POCKETBASE_UNAVAILABLE',
             },
           })
-        );
-        window.dispatchEvent(
-          new CustomEvent('app:quota-exceeded', { detail: { isQuotaExceeded: true } })
         );
       }
     }
@@ -396,88 +406,56 @@ export const handleFirestoreError = handleBackendError;
 const OUTBOX_STORAGE_KEY = 'bejo_pos_outbox_queue_v1';
 const MAX_OUTBOX_ENTRIES = 500;
 
-interface OutboxEntry {
-  id: string;
-  collection: string;
-  docId: string;
-  action: 'CREATE' | 'UPDATE' | 'DELETE';
-  data?: any;
-  timestamp: number;
-}
+type OutboxEntry = PendingWrite;
 
 let outboxCount = 0;
 
 function readOutbox(): OutboxEntry[] {
-  try {
-    const raw = localStorage.getItem(OUTBOX_STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as OutboxEntry[]) : [];
-  } catch {
-    return [];
+  const entries = readPendingWrites(localStorage, OUTBOX_STORAGE_KEY);
+  outboxCount = entries.length;
+  return entries;
+}
+
+async function updateOutbox(change: (entries: OutboxEntry[]) => OutboxEntry[]): Promise<boolean> {
+  const update = () => writeOutbox(change(readOutbox()));
+  if (typeof navigator !== 'undefined' && navigator.locks) {
+    return navigator.locks.request('bejo-pos-outbox', update);
   }
+  return update();
 }
 
 /**
- * Simpan antrean ke perangkat. Kuota penuh dicoba dengan memangkas entri
- * tertua (yang terbaru diselamatkan); bila tetap gagal, hasilnya false dan
- * pemanggil tidak boleh menyebut tulis ini "sudah diantre".
+ * Antrean lama tidak pernah dipangkas untuk memberi tempat bagi perubahan baru.
  */
 function writeOutbox(entries: OutboxEntry[]): boolean {
-  let persisted = entries;
-  let saved = false;
   try {
-    localStorage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(persisted));
-    saved = true;
-  } catch {
-    while (!saved && persisted.length > 0) {
-      persisted = persisted.slice(1);
-      try {
-        localStorage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(persisted));
-        saved = true;
-      } catch {
-        /* coba lagi dengan satu entri tertua dibuang */
-      }
-    }
+    persistPendingWrites(localStorage, OUTBOX_STORAGE_KEY, entries);
+  } catch (error) {
+    console.error('[PocketBase] Antrean tidak diubah; penyimpanan perangkat gagal:', error);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('app:quota-exceeded', { detail: { isQuotaExceeded: true } }));
     }
-    if (!saved) {
-      console.error('[PocketBase] Antrean tulis gagal disimpan sama sekali; perangkat penuh.');
-    }
+    return false;
   }
-  outboxCount = saved ? persisted.length : readOutbox().length;
+  outboxCount = entries.length;
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('bejo_outbox_queue_updated'));
     emitSyncStatus();
   }
-  return saved;
+  return true;
 }
 
 /** Simpan tulis yang gagal; pembaruan terbaru untuk kunci yang sama menimpa yang lama. */
-function enqueueOutbox(entry: Omit<OutboxEntry, 'id' | 'timestamp'>): boolean {
-  const entries = readOutbox();
-  const sameTarget = entries.findIndex(
-    (e) => e.collection === entry.collection && e.docId === entry.docId && e.action === entry.action
-  );
-  if (sameTarget >= 0) {
-    entries[sameTarget] = { ...entries[sameTarget], data: entry.data, timestamp: Date.now() };
-  } else {
-    entries.push({
+async function enqueueOutbox(entry: Omit<OutboxEntry, 'id' | 'timestamp'>): Promise<boolean> {
+  const saved = await updateOutbox((entries) => planPendingWrite(entries, {
       ...entry,
-      id: `mut_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: `mut_${Date.now()}_${crypto.randomUUID()}`,
       timestamp: Date.now(),
-    });
+    }, MAX_OUTBOX_ENTRIES));
+  if (!saved) {
+    throw new Error('Penyimpanan perangkat ini penuh. Antrean lama tetap disimpan; perubahan baru belum masuk antrean.');
   }
-  const saved = writeOutbox(entries.slice(-MAX_OUTBOX_ENTRIES));
-  if (saved) {
-    console.warn(
-      `[PocketBase] Tulis ${entry.action} ${entry.collection}/${entry.docId} diantre (outbox ${outboxCount}).`
-    );
-  } else {
-    console.error(
-      `[PocketBase] Tulis ${entry.action} ${entry.collection}/${entry.docId} TIDAK bisa diantre: penyimpanan perangkat penuh.`
-    );
-  }
-  return saved;
+  return true;
 }
 
 let outboxFlushInFlight: Promise<number> | null = null;
@@ -485,6 +463,14 @@ let outboxFlushInFlight: Promise<number> | null = null;
 async function sendOutboxEntry(entry: OutboxEntry): Promise<void> {
   if (entry.action === 'DELETE') {
     await executeRemoveRecord(entry.collection, entry.docId);
+  } else if (entry.collection === 'transactions' && entry.action === 'CREATE') {
+    const data = entry.data;
+    if (!data || typeof data.id !== 'string' || !Array.isArray(data.items) ||
+        typeof data.total !== 'number' || typeof data.timestamp !== 'number') {
+      throw new Error('Data penjualan dalam antrean tidak lengkap; periksa cadangan data.');
+    }
+    // upsertNewSale hanya membutuhkan nomor struk dan isi pembanding yang sudah diverifikasi.
+    await upsertNewSale({ ...data, id: data.id, items: data.items, total: data.total, timestamp: data.timestamp });
   } else {
     await executeUpsert(entry.collection, entry.docId, entry.data || {});
   }
@@ -506,8 +492,8 @@ async function attemptOutboxEntry(entry: OutboxEntry): Promise<{ ok: boolean; er
 
 /**
  * Kirim ulang seluruh antrean tulis secara berurutan.
- * Berhenti saat jaringan masih putus atau sesi belum bisa diperbarui; buang entri
- * yang ditolak PocketBase karena isian datanya agar antrean tidak macet selamanya.
+ * Berhenti saat jaringan masih putus atau sesi belum bisa diperbarui.
+ * Penolakan isian tetap disimpan beserta alasannya dan dilewati saat kirim ulang.
  */
 async function flushOutbox(): Promise<number> {
   if (outboxFlushInFlight) return outboxFlushInFlight;
@@ -515,23 +501,37 @@ async function flushOutbox(): Promise<number> {
   outboxFlushInFlight = (async () => {
     let flushed = 0;
     const dropEntry = (entry: OutboxEntry) =>
-      writeOutbox(readOutbox().filter((e) => e.id !== entry.id));
+      updateOutbox((entries) => entries.filter((e) => e.id !== entry.id));
 
     for (const entry of readOutbox()) {
       if (isCloudUnavailable || !hasDashboardSession) break;
+      if (entry.rejectedReason) continue;
       const result = await attemptOutboxEntry(entry);
       if (result.ok) {
-        dropEntry(entry);
+        if (!await dropEntry(entry)) break;
+        if (typeof window !== 'undefined' && !readOutbox().some((pending) =>
+          pending.collection === entry.collection && pending.docId === entry.docId
+        )) window.dispatchEvent(new CustomEvent('app:write-result', {
+          detail: { path: `${entry.collection}/${entry.docId}`, serverSaved: true, queuedForRetry: false },
+        }));
         flushed += 1;
         continue;
       }
       if (isRetryableWriteError(result.err)) break;
-      console.error(`[PocketBase] Antrean tulis ${entry.collection}/${entry.docId} dibuang:`, result.err);
-      dropEntry(entry);
+      const reason = result.err instanceof Error ? result.err.message : String(result.err);
+      console.error(`[PocketBase] Antrean ditolak; data dipertahankan:`, result.err);
+      const saved = await updateOutbox((entries) => entries.map((item) =>
+        item.id === entry.id ? { ...item, rejectedReason: reason } : item));
+      publishWriteWarning(new CloudWriteFailure(result.err), `${entry.collection}/${entry.docId}`);
+      if (!saved) break;
     }
     if (flushed > 0) console.log(`[PocketBase] ${flushed} tulis tertunda berhasil dikirim.`);
     return flushed;
-  })().finally(() => {
+  })().catch((error: unknown) => {
+    console.error('[PocketBase] Pengiriman antrean berhenti; data dipertahankan:', error);
+    publishWriteWarning(new CloudWriteFailure(error), 'antrean');
+    return 0;
+  }).finally(() => {
     outboxFlushInFlight = null;
   });
 
@@ -562,6 +562,7 @@ export interface SyncStatus {
 }
 
 interface RealtimeChannel {
+  readonly confirmed: boolean;
   attempt: () => void;
   revive: () => void;
   refetch: () => void;
@@ -575,6 +576,7 @@ const realtimeChannels = new Set<RealtimeChannel>();
 const syncListeners = new Set<(status: SyncStatus) => void>();
 
 let realtimeConnected = false;
+let realtimeWatchdogCleanup: (() => void) | null = null;
 let realtimeDownSince = 0;
 let realtimeWatchdogTimer: ReturnType<typeof setInterval> | null = null;
 let authAttemptSettled = false;
@@ -628,22 +630,24 @@ function refetchAllChannels(): void {
   realtimeChannels.forEach((channel) => channel.refetch());
 }
 
-function tickRealtimeWatchdog(): void {
-  if (typeof window === 'undefined') return;
-  const pb = getPB();
-  const nowConnected = hasDashboardSession && pb.realtime.isConnected;
-
-  if (nowConnected !== realtimeConnected) {
-    realtimeConnected = nowConnected;
-    if (nowConnected) {
-      // Event yang terjadi selama koneksi putus tidak pernah dikirim ke client
-      // ini, jadi tarik ulang snapshot dan kirim antrean tulis yang tertahan.
+function updateRealtimeConnection(): boolean {
+  const connected = hasDashboardSession && !isCloudUnavailable && getPB().realtime.isConnected &&
+    realtimeChannels.size > 0 && Array.from(realtimeChannels).every((channel) => channel.confirmed);
+  if (connected !== realtimeConnected) {
+    realtimeConnected = connected;
+    if (connected) {
       markSyncActivity();
       refetchAllChannels();
       void flushOutbox();
     }
     emitSyncStatus();
   }
+  return connected;
+}
+
+function tickRealtimeWatchdog(): void {
+  if (typeof window === 'undefined') return;
+  const nowConnected = updateRealtimeConnection();
 
   if (hasDashboardSession && realtimeChannels.size > 0 && !nowConnected) {
     if (!realtimeDownSince) {
@@ -652,6 +656,7 @@ function tickRealtimeWatchdog(): void {
       realtimeDownSince = Date.now();
       reviveAllChannels();
     }
+
   } else {
     realtimeDownSince = 0;
   }
@@ -668,7 +673,7 @@ function tickRealtimeWatchdog(): void {
 
   // Token yang kedaluwarsa di tengah sesi panjang membuat kanal masih terpasang
   // tapi tidak pernah lagi menerima perubahan dari perangkat lain.
-  if (hasDashboardSession && realtimeChannels.size > 0 && !pb.authStore.isValid) {
+  if (hasDashboardSession && realtimeChannels.size > 0 && !getPB().authStore.isValid) {
     void ensureCloudSession();
   }
 
@@ -686,7 +691,7 @@ function ensureRealtimeWatchdog(): void {
   };
 
   window.addEventListener('online', revive);
-  document.addEventListener('visibilitychange', () => {
+  const onVisible = () => {
     if (document.visibilityState !== 'visible') return;
     // Tab yang lama di background kehilangan SSE; bangun ulang lalu tarik snapshot.
     const pb = getPB();
@@ -695,13 +700,20 @@ function ensureRealtimeWatchdog(): void {
     } else {
       refetchAllChannels();
     }
-  });
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  realtimeWatchdogCleanup = () => {
+    window.removeEventListener('online', revive);
+    document.removeEventListener('visibilitychange', onVisible);
+  };
 }
 
 function stopRealtimeWatchdogIfIdle(): void {
   if (realtimeChannels.size === 0 && realtimeWatchdogTimer) {
     clearInterval(realtimeWatchdogTimer);
     realtimeWatchdogTimer = null;
+    realtimeWatchdogCleanup?.();
+    realtimeWatchdogCleanup = null;
   }
 }
 
@@ -845,7 +857,7 @@ async function accountApiRequest(
  * kedaluwarsa, simpan di outbox agar dikirim ulang saat koneksi/sesi kembali;
  * entri lama untuk target yang sama dibuang karena tulis ini sudah membawa
  * kondisi terbaru. Penolakan 4xx lainnya (payload memang tidak akan pernah
- * diterima) dibuang dari antrean supaya antrean tidak pernah macet.
+ * diterima) tetap dilaporkan tanpa menghapus data antrean.
  */
 function isRetryableWriteError(err: any): boolean {
   if (isNetworkError(err)) return true;
@@ -861,10 +873,11 @@ async function guardNetworkWrite(
   data: any,
   run: () => Promise<void>
 ): Promise<void> {
+  const pendingIds = readOutbox().filter((entry) => entry.collection === collection && entry.docId === docId).map((entry) => entry.id);
   let caught: any = null;
   try {
     await run();
-    dropOutboxTarget(collection, docId);
+    await dropOutboxTarget(pendingIds);
     return;
   } catch (err) {
     caught = err;
@@ -874,27 +887,28 @@ async function guardNetworkWrite(
   if (isSessionRejected(caught) && (await ensureCloudSession())) {
     try {
       await run();
-      dropOutboxTarget(collection, docId);
+      await dropOutboxTarget(pendingIds);
       return;
     } catch (err) {
       caught = err;
     }
   }
   if (isRetryableWriteError(caught)) {
-    const queued = enqueueOutbox({ collection, docId, action, data });
-    if (!queued && caught && typeof caught === 'object') {
-      // Antrean tidak bertahan di perangkat (kuota penuh); layar tidak boleh
-      // menjanjikan "akan terkirim otomatis" untuk tulis yang tidak diantre.
-      caught.outboxPersistFailed = true;
+    try {
+      await enqueueOutbox({ collection, docId, action, data });
+    } catch (error) {
+      throw new CloudWriteFailure(error);
     }
+    throw new CloudWriteFailure(caught, true);
   }
   throw caught;
 }
 
-function dropOutboxTarget(collection: string, docId: string): void {
-  if (!outboxCount) return;
-  const kept = readOutbox().filter((e) => !(e.collection === collection && e.docId === docId));
-  if (kept.length !== outboxCount) writeOutbox(kept);
+async function dropOutboxTarget(ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  if (!await updateOutbox((entries) => entries.filter((entry) => !ids.includes(entry.id)))) {
+    console.error('[PocketBase] Tulis terkirim, tetapi tanda antrean belum dapat dibersihkan.');
+  }
 }
 
 async function upsertRecord(
@@ -1042,20 +1056,26 @@ export async function safeCloudWrite(
   opType: OperationType,
   path: string
 ): Promise<void> {
-  try {
+  return observeCloudWrite(async () => {
     await authReady;
     await operation();
     isCloudUnavailable = false;
-  } catch (err: any) {
-    if (isNetworkError(err)) {
-      // Tulis yang gagal sudah masuk outbox (lihat guardNetworkWrite) dan
-      // dikirim ulang begitu koneksi kembali — tidak ada data yang hilang.
-      isCloudUnavailable = true;
-      handleBackendError(err, opType, path);
+  }, (outcome, failure) => {
+    if (outcome.serverSaved) {
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('app:write-result', { detail: { ...outcome, path } }));
       return;
     }
-    handleBackendError(err, opType, path);
-    throw err;
+    const error = failure || new CloudWriteFailure(outcome.error, outcome.queuedForRetry);
+    handleBackendError(error, opType, path);
+    publishWriteWarning(error, path);
+  });
+}
+
+function publishWriteWarning(error: CloudWriteFailure, path: string): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('app:write-result', {
+      detail: { path, serverSaved: false, queuedForRetry: error.queuedForRetry, error: error.message },
+    }));
   }
 }
 
@@ -1070,19 +1090,24 @@ export async function safeCloudWrite(
 function createSafeSubscription(
   path: string,
   opType: OperationType,
-  setup: (onError: (error: any) => void) => { stop: () => void; refetch: () => void }
+  setup: (onError: (error: any) => void) => { stop: () => void; refetch: () => void; ready: Promise<void> }
 ): () => void {
-  let live: { stop: () => void; refetch: () => void } | null = null;
+  let live: { stop: () => void; refetch: () => void; ready: Promise<void> } | null = null;
   let disposed = false;
+  let confirmed = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let retryDelay = 3000;
 
   const stopLive = () => {
+    confirmed = false;
     if (!live) return;
     try {
       live.stop();
-    } catch {}
+    } catch (error) {
+      console.error('[Realtime] Gagal menghentikan kanal:', error);
+    }
     live = null;
+    updateRealtimeConnection();
   };
 
   const attempt = () => {
@@ -1102,6 +1127,15 @@ function createSafeSubscription(
         }
         try {
           live = setup(onError);
+          const installed = live;
+          installed.ready.then(() => {
+            if (!disposed && live === installed) {
+              confirmed = true;
+              updateRealtimeConnection();
+            }
+          }).catch((error: unknown) => {
+            if (!disposed && live === installed) onError(error);
+          });
           retryDelay = 3000;
         } catch (err) {
           onError(err);
@@ -1120,6 +1154,7 @@ function createSafeSubscription(
   };
 
   const onError = (error: any) => {
+    if (disposed) return;
     handleBackendError(error, opType, path);
     stopLive();
     // Sesi kedaluwarsa membuat kanal diam-diam tidak pernah lagi menerima
@@ -1134,6 +1169,7 @@ function createSafeSubscription(
   };
 
   const channel: RealtimeChannel = {
+    get confirmed() { return confirmed; },
     attempt,
     revive: () => {
       stopLive();
@@ -1144,8 +1180,9 @@ function createSafeSubscription(
       disposed = true;
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = null;
-      stopLive();
       realtimeChannels.delete(channel);
+      stopLive();
+      updateRealtimeConnection();
       stopRealtimeWatchdogIfIdle();
       emitSyncStatus();
     },
@@ -1167,75 +1204,38 @@ function subscribeCollection(
   onData: (items: any[]) => void,
   onError: (error: any) => void,
   options?: { filter?: string; sort?: string }
-): { stop: () => void; refetch: () => void } {
+): { stop: () => void; refetch: () => void; ready: Promise<void> } {
   const service = pbService(collection);
   let cancelled = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let running = false;
-  let pending = false;
-
-  const load = async () => {
-    try {
+  const refresh = createRealtimeRefresh(async () => {
       const items = await fetchAllRecords(collection, {
         filter: options?.filter,
         sort: options?.sort,
       });
       if (cancelled) return;
       markSyncActivity();
-      onData(items);
-    } catch (err) {
-      if (!cancelled) onError(err);
-    }
-  };
+      const projected = projectPendingCollection(collection, items, readOutbox());
+      onData(projected);
+  }, onError, 200);
 
-  const run = async () => {
-    if (cancelled) return;
-    if (running) {
-      pending = true;
-      return;
-    }
-    running = true;
-    try {
-      await load();
-    } finally {
-      running = false;
-      if (pending && !cancelled) {
-        pending = false;
-        schedule();
-      }
-    }
-  };
-
-  // Kumpulkan beberapa event realtime beruntun menjadi satu reload.
-  // Tanpa ini, batch write (mis. impor/sinkron agen) memicu puluhan
-  // request sekaligus dan membuat server kewalahan.
-  const schedule = () => {
-    if (cancelled) return;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = null;
-      void run();
-    }, 200);
-  };
-
-  const unsub = subscribeRealtime(service as any, '*', () => {
+  const unsub = subscribeRealtime(service, '*', () => {
     markSyncActivity();
-    schedule();
+    refresh.refetch();
   });
 
   // Ambil snapshot awal SEKARANG. Sebelumnya data baru dimuat setelah
   // ada event realtime, sehingga client yang baru dibuka / setelah
   // localStorage dibersihkan tidak pernah menerima data dari server.
-  void run();
+  refresh.start();
 
   return {
     stop: () => {
       cancelled = true;
-      if (timer) clearTimeout(timer);
-      timer = null;
-      unsub();
+      refresh.stop();
+      unsub.stop();
     },
-    refetch: schedule,
+    refetch: refresh.refetch,
+    ready: unsub.ready,
   };
 }
 
@@ -1247,55 +1247,36 @@ function subscribeRecord(
   id: string,
   onData: (item: any | null) => void,
   onError: (error: any) => void
-): { stop: () => void; refetch: () => void } {
+): { stop: () => void; refetch: () => void; ready: Promise<void> } {
   const service = pbService(collection);
   let cancelled = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-
-  const load = async () => {
-    try {
+  const refresh = createRealtimeRefresh(async () => {
       const item = await fetchOneRecord(collection, id);
       if (cancelled) return;
       markSyncActivity();
-      onData(item);
-    } catch (err) {
-      if (!cancelled) onError(err);
-    }
-  };
-
-  const schedule = () => {
-    if (cancelled) return;
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = null;
-      void load();
-    }, 150);
-  };
+      onData(projectPendingRecord(collection, id, item, readOutbox()));
+  }, onError, 150);
 
   // Subscribe ke '*' lalu filter apakah record yang berubah sesuai dengan ID yang dicari
-  const unsub = subscribeRealtime(service as any, '*', (e) => {
+  const unsub = subscribeRealtime(service, '*', (e) => {
     const recId = e?.record?.id;
     const legId = e?.record?.[LEGACY_ID_FIELD];
     if (recId === id || legId === id) {
-      if (e?.action === 'delete') {
-        if (!cancelled) onData(null);
-        return;
-      }
-      schedule();
+      refresh.refetch();
     }
   });
 
   // Snapshot awal tanpa menunggu event
-  void load();
+  refresh.start();
 
   return {
     stop: () => {
       cancelled = true;
-      if (timer) clearTimeout(timer);
-      timer = null;
-      unsub();
+      refresh.stop();
+      unsub.stop();
     },
-    refetch: schedule,
+    refetch: refresh.refetch,
+    ready: unsub.ready,
   };
 }
 
@@ -1453,7 +1434,7 @@ function txSignature(tx: Partial<Transaction> | null | undefined): string {
  * Dua perangkat offline bisa menghasilkan nomor yang sama; penjualan yang
  * datang belakangan memakai nomor bebas, bukan menimpa struk perangkat lain.
  */
-async function nextFreeServerReceiptId(tx: Transaction): Promise<string | null> {
+async function nextFreeServerReceiptId(tx: { id: string }): Promise<string | null> {
   const parsed = parseReceiptId(tx.id);
   if (!parsed) return null;
   const serverList = await fetchAllRecords('transactions');
@@ -1477,7 +1458,7 @@ async function nextFreeServerReceiptId(tx: Transaction): Promise<string | null> 
  * disentuh. Isi sama persis berarti kirim ulang/edit sah dan boleh diperbarui.
  * Mengembalikan id akhir yang benar-benar tersimpan di server.
  */
-async function upsertNewSale(tx: Transaction): Promise<string> {
+async function upsertNewSale(tx: Partial<Transaction> & { id: string }): Promise<string> {
   const docId = toStoredDocId(tx.id);
   const existing = await findByAppId('transactions', docId);
   if (existing) {
@@ -1491,12 +1472,12 @@ async function upsertNewSale(tx: Transaction): Promise<string> {
         );
       }
       console.warn(`[PocketBase] Struk ${tx.id} bentrok dengan penjualan lain; memakai nomor bebas ${freeId}.`);
-      const renumbered: Transaction = { ...tx, id: freeId };
-      await upsertRecord('transactions', toStoredDocId(freeId), renumbered as any);
+      const renumbered = { ...tx, id: freeId };
+      await executeUpsert('transactions', toStoredDocId(freeId), renumbered);
       return freeId;
     }
   }
-  await upsertRecord('transactions', docId, tx as any);
+  await executeUpsert('transactions', docId, tx);
   return tx.id;
 }
 
@@ -1513,7 +1494,9 @@ export async function saveTransactionCloud(
   let finalId = tx.id;
   await safeCloudWrite(async () => {
     if (mode === 'new') {
-      finalId = await upsertNewSale(tx);
+      await guardNetworkWrite('transactions', safeDocId, 'CREATE', tx, async () => {
+        finalId = await upsertNewSale(tx);
+      });
     } else {
       await upsertRecord('transactions', safeDocId, tx as any);
     }
@@ -1533,8 +1516,8 @@ export async function deleteTransactionCloud(txId: string): Promise<void> {
  * Pemanggil memakai ini untuk menulis status yang benar: "akan terkirim otomatis"
  * bukan "gagal", dan sebaliknya.
  */
-export function isWriteQueuedForRetry(err: any): boolean {
-  return isRetryableWriteError(err) && !err?.outboxPersistFailed;
+export function isWriteQueuedForRetry(err: unknown): boolean {
+  return err instanceof CloudWriteFailure && err.queuedForRetry;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1578,6 +1561,68 @@ export async function saveStoreInfoCloud(info: StoreInfo): Promise<void> {
   return safeCloudWrite(async () => {
     await upsertRecord('settings', 'store_info', info as any);
   }, OperationType.WRITE, 'settings/store_info');
+}
+
+export function subscribeFinancialSettings(onData: (settings: FinancialSettings | null) => void): () => void {
+  return createSafeSubscription('settings/financial_settings', OperationType.GET, (onError) =>
+    subscribeRecord('settings', 'financial_settings', (item) => onData(item?.settings ?? null), onError));
+}
+
+export async function saveFinancialSettingsCloud(settings: FinancialSettings): Promise<void> {
+  return safeCloudWrite(() => upsertRecord('settings', 'financial_settings', { settings }),
+    OperationType.WRITE, 'settings/financial_settings');
+}
+
+export function subscribeAiSettings(onData: (settings: BejoAiSettings | null) => void): () => void {
+  return createSafeSubscription('settings/ai_settings', OperationType.GET, (onError) =>
+    subscribeRecord('settings', 'ai_settings', (item) => onData(item?.settings ?? null), onError));
+}
+
+export async function saveAiSettingsCloud(settings: BejoAiSettings): Promise<void> {
+  return safeCloudWrite(() => upsertRecord('settings', 'ai_settings', { settings }),
+    OperationType.WRITE, 'settings/ai_settings');
+}
+
+const OPEN_ACCOUNT_PREFIX = 'open_account_';
+
+export function subscribeOpenAccountConfigs(
+  onData: (configs: Record<string, OpenAccountCustomerConfig>) => void
+): () => void {
+  return createSafeSubscription('settings/open_account_configs', OperationType.LIST, (onError) =>
+    subscribeCollection('settings', (items) => {
+      const configs: Record<string, OpenAccountCustomerConfig> = {};
+      for (const item of items) {
+        if (String(item.id).startsWith(OPEN_ACCOUNT_PREFIX) && item.config?.customerId) {
+          configs[item.config.customerId] = item.config;
+        }
+      }
+      onData(configs);
+    }, onError));
+}
+
+export async function saveOpenAccountCustomerConfigCloud(
+  customerId: string,
+  config: OpenAccountCustomerConfig | null
+): Promise<void> {
+  const id = OPEN_ACCOUNT_PREFIX + encodeURIComponent(customerId);
+  return safeCloudWrite(() => config ? upsertRecord('settings', id, { config }) : removeRecord('settings', id),
+    config ? OperationType.WRITE : OperationType.DELETE, `settings/${id}`);
+}
+
+export async function saveOpenAccountConfigsCloud(
+  configs: Record<string, OpenAccountCustomerConfig>
+): Promise<void> {
+  const writes = await Promise.allSettled(Object.entries(configs).map(([customerId, config]) =>
+    saveOpenAccountCustomerConfigCloud(customerId, { ...config, customerId })));
+  const failed = writes.find((result) => result.status === 'rejected');
+  if (failed?.status === 'rejected') throw failed.reason;
+  const existing = await fetchAllRecords('settings');
+  for (const item of existing) {
+    if (String(item.id).startsWith(OPEN_ACCOUNT_PREFIX) && item.config?.customerId &&
+        !Object.hasOwn(configs, item.config.customerId)) {
+      await saveOpenAccountCustomerConfigCloud(item.config.customerId, null);
+    }
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1808,6 +1853,63 @@ export function subscribeAssetAdjustments(
   );
 }
 
+/**
+ * Daftar aset tetap (tab Stok -> Penambahan Aset). onData hanya dipanggil
+ * setelah snapshot server benar-benar terbaca, jadi pemanggil boleh memakainya
+ * sebagai tanda "daftar sudah dimuat". Foto tidak ikut; photoDataUrl menunjuk
+ * ke alamat foto asli di server.
+ */
+export function subscribeFixedAssets(onData: (items: FixedAsset[]) => void): () => void {
+  return createSafeSubscription('fixed_assets', OperationType.LIST, (onError) =>
+    subscribeCollection('fixed_assets', (items) => {
+      const list = (items as Record<string, unknown>[])
+        .map((item) => fixedAssetFromRecord(item))
+        .filter((item): item is FixedAsset => Boolean(item));
+      onData(sortFixedAssets(list));
+    }, onError)
+  );
+}
+
+/**
+ * Ambil daftar aset tetap langsung dari server (bukan cermin perangkat) untuk
+ * berkas cadangan. Melempar galat bila sesi belum aktif, server tidak menjawab,
+ * atau ada record yang tidak terbaca: berkas tidak boleh diam-diam kurang isi.
+ */
+export async function fetchFixedAssetsFromServer(): Promise<FixedAsset[]> {
+  await authReady;
+  if (!hasDashboardSession) {
+    throw new Error('Daftar aset tetap belum bisa diambil: sesi login ke server belum aktif.');
+  }
+  let records: Record<string, unknown>[];
+  try {
+    records = await fetchAllRecords('fixed_assets');
+    isCloudUnavailable = false;
+  } catch (err: any) {
+    if (isNetworkError(err)) isCloudUnavailable = true;
+    const status = Number(err?.status || 0);
+    const reason = status ? `kode ${status}` : 'server tidak bisa dihubungi';
+    throw new Error(`Daftar aset tetap belum bisa diambil dari server (${reason}).`);
+  }
+  const list = records.map((item) => fixedAssetFromRecord(item));
+  const unreadable = list.filter((item) => !item).length;
+  if (unreadable > 0) {
+    throw new Error(`${unreadable} data aset tetap dari server tidak terbaca.`);
+  }
+  return sortFixedAssets(list as FixedAsset[]);
+}
+
+/**
+ * Pulihkan aset tetap dari berkas cadangan lewat rute server (koleksi
+ * `fixed_assets` hanya bisa ditulis server). Tidak memakai antrean kirim ulang
+ * karena foto asli tidak muat di penyimpanan perangkat; kegagalan dilempar.
+ */
+export async function restoreFixedAssetCloud(item: FixedAsset): Promise<void> {
+  // Berkas tanpa isi foto (mis. salinan perangkat) hanya membawa alamat foto di
+  // server. Kirim kosong + sidiknya: server memakai foto yang sama bila masih ada,
+  // atau menolak apa adanya bila fotonya sudah hilang.
+  const photo = typeof item?.photoDataUrl === 'string' && item.photoDataUrl.startsWith('data:') ? item.photoDataUrl : '';
+  await restoreFixedAssetToServer({ ...item, photoDataUrl: photo });
+}
 export async function saveAssetAdjustmentCloud(item: AssetAdjustment): Promise<void> {
   return safeCloudWrite(async () => {
     await upsertRecord('asset_adjustments', item.id, item as any);
@@ -2086,15 +2188,16 @@ export async function saveAiChatMessageCloud(message: AiInternalChatMessage): Pr
 /*  17. User Mentions                                                          */
 /* -------------------------------------------------------------------------- */
 export function subscribeUserMentions(
-  targetUsername: string,
+  targetUsername: string | (() => string),
   onData: (notifications: UserMentionNotification[]) => void
 ): () => void {
   return createSafeSubscription('user_mentions', OperationType.LIST, (onError) =>
     subscribeCollection(
       'user_mentions',
       (items) => {
+        const target = typeof targetUsername === 'function' ? targetUsername() : targetUsername;
         const list = (items as UserMentionNotification[]).filter((d) =>
-          d.targetUsername ? d.targetUsername.toLowerCase() === targetUsername.toLowerCase() : false
+          d.targetUsername ? d.targetUsername.toLowerCase() === target.toLowerCase() : false
         );
         list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
         onData(list);
@@ -2477,7 +2580,12 @@ export async function saveLandingConfigCloud(config: LandingPageConfig): Promise
 /* -------------------------------------------------------------------------- */
 /*  Database seeding                                                          */
 /* -------------------------------------------------------------------------- */
-export function seedDatabaseIfEmpty(): Promise<void> {
+export async function seedDatabaseIfEmpty(): Promise<void> {
+  await authReady;
+  if (!hasDashboardSession || isCloudUnavailable) {
+    console.log('[PocketBase] Data awal ditunda sampai sesi dashboard siap.');
+    return;
+  }
   if (!seedPromise) {
     seedPromise = runSeed().catch((err) => {
       seedPromise = null; // izinkan percobaan ulang bila gagal

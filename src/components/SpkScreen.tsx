@@ -150,7 +150,7 @@ import {
 import { printThermalElement } from '../utils/thermalPrinter';
 import { StoreLogo } from './StoreLogo';
 import { OpenAccountGroupCard } from './spk/OpenAccountGroupCard';
-import { groupOpenAccountOrders, OpenAccountCustomerGroup } from '../utils/openAccountStorage';
+import { groupOpenAccountOrders, OpenAccountCustomerGroup, subscribeOpenAccountChanges } from '../utils/openAccountStorage';
 import { getPermanentDeveloperUser } from '../utils/authSecurity';
 import { checkPasswordPolicy } from '../utils/credentialPolicy';
 import { canManageRecords } from '../utils/recordAccess';
@@ -1457,9 +1457,11 @@ export const SpkScreen: React.FC<SpkScreenProps> = ({
     return filteredOrders.filter((o) => o.status === 'OPEN_ACCOUNT');
   }, [filteredOrders]);
 
+  const [openAccountVersion, setOpenAccountVersion] = useState(0);
+  useEffect(() => subscribeOpenAccountChanges(() => setOpenAccountVersion((value) => value + 1)), []);
   const openAccountGroups = useMemo(() => {
     return groupOpenAccountOrders(openAccountOrders);
-  }, [openAccountOrders]);
+  }, [openAccountOrders, openAccountVersion]);
 
   // Form Calculations (Multi-product totals)
   const calculatedTotalItems = useMemo(() => {

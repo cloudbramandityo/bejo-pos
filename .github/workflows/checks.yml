@@ -1,0 +1,29 @@
+name: Application checks
+on:
+  push:
+  pull_request:
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run check:robustness
+      - run: npm run check:users && npm run check:sales && npm run check:invoice && npm run check:invoice-identity
+      - run: npm run check:backup && npm run check:access && npm run check:journal && npm run check:entity && npm run check:tax-years
+      - run: npm run check:trend && npm run check:agent-period && npm run check:reconciliation && npm run check:branding
+      - run: npm run check:blueprint
+      - run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+      - run: npm run test:database
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failures
+          path: test-results/

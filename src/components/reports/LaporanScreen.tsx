@@ -8,7 +8,7 @@
  * sehingga navigasi navbar lebih ringkas (satu tab "Laporan" untuk semua laporan).
  */
 import React, { useState } from 'react';
-import { Receipt, Landmark, BookOpen, Scale } from 'lucide-react';
+import { Receipt, Landmark, BookOpen, Scale, Boxes } from 'lucide-react';
 import { TransactionHistoryScreen } from '../TransactionHistoryScreen';
 import { LaporanKeuanganScreen } from './LaporanKeuanganScreen';
 import {
@@ -29,6 +29,8 @@ import { getJournalAccess } from '../../utils/journalAccessPolicy';
 import { canViewAllReportMenus } from '../../utils/recordAccess';
 import type { SalesWriteOutcome } from '../../utils/salesTransactionStore';
 import { describeAuditActor } from '../../utils/auditActor';
+import type { FixedAsset } from '../../utils/fixedAssets';
+import { FixedAssetReport } from './FixedAssetReport';
 
 const LaporanJurnalScreen = React.lazy(() =>
   import('../journal/LaporanJurnalScreen').then((module) => ({
@@ -46,6 +48,8 @@ interface LaporanScreenProps {
   transactions: Transaction[];
   stockTransactions: StockTransaction[];
   assetAdjustments?: AssetAdjustment[];
+  fixedAssets: FixedAsset[];
+  fixedAssetsReady: boolean;
   invoices: Invoice[];
   isStoreOnline?: boolean;
   storeName?: string;
@@ -68,7 +72,7 @@ interface LaporanScreenProps {
   currentUserName?: string;
 }
 
-type LaporanSubTab = 'penjualan' | 'keuangan' | 'rekonsiliasi' | 'jurnal';
+type LaporanSubTab = 'penjualan' | 'keuangan' | 'rekonsiliasi' | 'jurnal' | 'aset';
 
 export const LaporanScreen: React.FC<LaporanScreenProps> = (props) => {
   const [activeSubTab, setActiveSubTab] = useState<LaporanSubTab>('penjualan');
@@ -93,6 +97,12 @@ export const LaporanScreen: React.FC<LaporanScreenProps> = (props) => {
             label: 'Rekonsiliasi',
             icon: Scale,
             desc: 'Analisis varians & analisis komparatif',
+          },
+          {
+            key: 'aset' as const,
+            label: 'Laporan Aset',
+            icon: Boxes,
+            desc: 'Daftar dan nilai pembelian aset',
           },
         ]
       : []),
@@ -189,6 +199,8 @@ export const LaporanScreen: React.FC<LaporanScreenProps> = (props) => {
           onUpdateTransaction={props.onUpdateTransaction}
           onDeleteTransaction={props.onDeleteTransaction}
         />
+      ) : visibleSubTab === 'aset' ? (
+        <FixedAssetReport assets={props.fixedAssets} ready={props.fixedAssetsReady} />
       ) : visibleSubTab === 'rekonsiliasi' ? (
         <React.Suspense
           fallback={

@@ -159,9 +159,9 @@ export const TaxScreen: React.FC<TaxScreenProps> = ({ currentUser }) => {
       }
     });
     const unsubReturns = subscribeTaxAnnualReturns((cloudReturns) => {
-      if (cloudReturns && cloudReturns.length > 0) {
-        setAllReturns(cloudReturns);
+      if (cloudReturns) {
         saveStoredAnnualReturns(cloudReturns);
+        setAllReturns(cloudReturns.length ? cloudReturns : getStoredAnnualReturns());
       }
     });
     const unsubBillings = subscribeTaxMonthlyBillings((cloudBillings) => {
@@ -174,6 +174,16 @@ export const TaxScreen: React.FC<TaxScreenProps> = ({ currentUser }) => {
       unsubReturns();
       unsubBillings();
     };
+  }, []);
+
+  useEffect(() => {
+    const update = (event: Event) => {
+      if (event instanceof CustomEvent && Array.isArray(event.detail)) {
+        setAllReturns(event.detail.length ? event.detail : getStoredAnnualReturns());
+      }
+    };
+    window.addEventListener('bejo_annual_tax_returns_updated', update);
+    return () => window.removeEventListener('bejo_annual_tax_returns_updated', update);
   }, []);
 
   // Active return for selected year

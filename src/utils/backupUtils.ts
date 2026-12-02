@@ -98,6 +98,9 @@ import {
   saveTransactionCloud,
   saveShiftCloud,
   saveStoreInfoCloud,
+  saveOpenAccountConfigsCloud,
+  saveFinancialSettingsCloud,
+  saveAiSettingsCloud,
   saveStoreProfileCloud,
   saveActiveStoreProfileIdCloud,
   saveCustomRoleCloud,
@@ -124,8 +127,12 @@ import {
   saveTaxYearsCloud,
   saveEntityRegistryCloud,
   saveAccountChartCloud,
-  saveLedgerEntryCloud
+  saveLedgerEntryCloud,
+  restoreFixedAssetCloud,
+  fetchFixedAssetsFromServer
 } from '../backend/pocketbaseBackend';
+import { fetchFixedAssetPhotoDataUrl, readStoredFixedAssets, writeStoredFixedAssets } from './fixedAssetClient';
+import type { FixedAsset } from './fixedAssets';
 import { BACKUP_DOMAINS, countBackupDomainValue } from './backupDomains';
 import { aggregateAdjustment } from './assetAdjustments';
 import { currentStoreAssetValue } from './assetTrend';
@@ -139,6 +146,16 @@ interface DomainAccess {
   read: () => any;
   restore: (value: any) => void;
   cloud?: (value: any) => Promise<void>;
+  /**
+   * Lengkapi isi berkas yang tidak tersimpan di perangkat (mis. foto asli aset
+   * tetap). Gagal = berkas cadangan tidak dibuat, bukan dibuat tanpa isinya.
+   */
+  attach?: (value: any) => Promise<any>;
+  /**
+   * Isi resmi domain yang sumbernya server, bukan cermin perangkat (cermin bisa
+   * tertinggal atau gagal ditulis). Berkas lengkap selalu memakai hasil ini.
+   */
+  serverSource?: () => Promise<any>;
 }
 
 const DOMAIN_ACCESS: Record<string, DomainAccess> = {
@@ -186,6 +203,7 @@ const DOMAIN_ACCESS: Record<string, DomainAccess> = {
   openAccountConfigs: {
     read: getStoredOpenAccountConfigs,
     restore: (value) => saveStoredOpenAccountConfigs(value),
+    cloud: (value) => saveOpenAccountConfigsCloud(value),
   },
   suppliers: {
     read: getStoredSuppliers,
@@ -230,6 +248,24 @@ const DOMAIN_ACCESS: Record<string, DomainAccess> = {
     read: getStoredAssetAdjustments,
     restore: (value) => saveStoredAssetAdjustments(value),
     cloud: (value) => saveAssetAdjustmentCloud(value),
+  },
+  fixedAssets: {
+    read: readStoredFixedAssets,
+    restore: (value) => writeStoredFixedAssets(value),
+    cloud: (value) => restoreFixedAssetCloud(value),
+    serverSource: async () => {
+      const list = await fetchFixedAssetsFromServer();
+      writeStoredFixedAssets(list);
+      return list;
+    },
+    attach: async (value: FixedAsset[]) => {
+      const list = Array.isArray(value) ? value : [];
+      const out: FixedAsset[] = [];
+      for (const asset of list) {
+        out.push({ ...asset, photoDataUrl: asset.photoSha256 ? await fetchFixedAssetPhotoDataUrl(asset) : '' });
+      }
+      return out;
+    },
   },
 
   spkOrders: {
@@ -306,7 +342,8 @@ const DOMAIN_ACCESS: Record<string, DomainAccess> = {
   },
   financialSettings: {
     read: getStoredFinancialSettings,
-    restore: (value) => saveStoredFinancialSettings(value),
+    restore: (value) => saveStoredFinancialSettings(value, true),
+    cloud: (value) => saveFinancialSettingsCloud(value),
   },
   activityLogs: {
     read: getStoredActivityLogs,
@@ -332,7 +369,8 @@ const DOMAIN_ACCESS: Record<string, DomainAccess> = {
   },
   aiSettings: {
     read: getStoredAiSettings,
-    restore: (value) => saveStoredAiSettings(value),
+    restore: (value) => saveStoredAiSettings(value, true),
+    cloud: (value) => saveAiSettingsCloud(value),
   },
   aiChatMessages: {
     read: getStoredAiChatMessages,
@@ -368,6 +406,15 @@ export interface PosBackupPayload {
     counts: Record<string, number>;
   };
   data: Record<string, any>;
+  /**
+   * Apakah isi yang hanya ada di server (daftar terbaru + foto asli aset tetap)
+   * ikut. Salinan perangkat ditandai tidak lengkap; berkas unduhan lengkap.
+   * Berkas lama tanpa penanda ini memang belum memuat domain tersebut.
+   */
+  completeness?: {
+    complete: boolean;
+    missing: { key: string; label: string; reason: string }[];
+  };
 }
 
 export interface BackupDomainCount {
@@ -412,6 +459,9 @@ export function generateBackupPayload(): PosBackupPayload {
   }
 
   const now = new Date();
+  const missing = BACKUP_DOMAINS
+    .filter((domain) => DOMAIN_ACCESS[domain.key]?.serverSource || DOMAIN_ACCESS[domain.key]?.attach)
+    .map((domain) => ({ key: domain.key, label: domain.label, reason: SERVER_ONLY_REASON }));
 
   return {
     app: 'BEJO Digital Print & INVENTORY',
@@ -421,7 +471,22 @@ export function generateBackupPayload(): PosBackupPayload {
     storeName: data.storeInfo?.storeName || 'BEJO Digital Print',
     summary: { totalRecords, counts },
     data,
+    completeness: { complete: missing.length === 0, missing },
   };
+}
+
+const SERVER_ONLY_REASON = 'Daftar terbaru dan foto aslinya hanya ada di server, belum ikut di salinan perangkat ini.';
+
+/**
+ * Kalimat peringatan untuk berkas yang tidak lengkap (mis. salinan perangkat).
+ * null = berkas lengkap, atau berkas lama yang memang belum memuat domain itu.
+ */
+export function incompleteBackupNotice(payload: PosBackupPayload | null): string | null {
+  const info = payload?.completeness;
+  if (!info || info.complete !== false) return null;
+  const labels = Array.isArray(info.missing) ? info.missing.map((item) => item?.label).filter(Boolean) : [];
+  const what = labels.length ? labels.join(', ') : 'Sebagian isi';
+  return `Berkas ini tidak lengkap: ${what} belum ikut utuh. Foto yang tidak ada di berkas hanya pulih bila server masih menyimpannya.`;
 }
 
 /**
@@ -443,10 +508,34 @@ export function payloadDomainCounts(payload: PosBackupPayload | null): BackupDom
 }
 
 /**
+ * Isi berkas cadangan lengkap untuk diunduh: sama dengan generateBackupPayload,
+ * ditambah isi yang hanya ada di server (foto asli aset tetap). Melempar galat
+ * bila satu isi gagal diambil, supaya berkas tidak diam-diam kehilangan foto.
+ */
+export async function prepareBackupPayload(): Promise<PosBackupPayload> {
+  const payload = generateBackupPayload();
+  for (const domain of BACKUP_DOMAINS) {
+    const access = DOMAIN_ACCESS[domain.key];
+    if (access?.serverSource) {
+      const fresh = await access.serverSource();
+      const before = payload.summary.counts[domain.key] || 0;
+      const after = countBackupDomainValue(domain.shape, fresh);
+      payload.data[domain.key] = fresh;
+      payload.summary.counts[domain.key] = after;
+      payload.summary.totalRecords += after - before;
+    }
+    if (!access?.attach || !domainHasValue(domain, payload.data[domain.key])) continue;
+    payload.data[domain.key] = await access.attach(payload.data[domain.key]);
+  }
+  payload.completeness = { complete: true, missing: [] };
+  return payload;
+}
+
+/**
  * Triggers a browser download of the backup JSON file
  */
-export function downloadBackupJSON(customStoreName?: string): { fileName: string; sizeBytes: number; summary: PosBackupPayload['summary'] } {
-  const payload = generateBackupPayload();
+export async function downloadBackupJSON(customStoreName?: string): Promise<{ fileName: string; sizeBytes: number; summary: PosBackupPayload['summary'] }> {
+  const payload = await prepareBackupPayload();
   const jsonString = JSON.stringify(payload, null, 2);
 
   const cleanStoreName = (customStoreName || payload.storeName || 'BEJO Digital Print')

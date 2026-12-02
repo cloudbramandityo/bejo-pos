@@ -4,14 +4,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Bell, X, ExternalLink, Sparkles } from 'lucide-react';
 import { Navbar } from './components/Navbar';
-import { PosScreen } from './components/PosScreen';
-import { InventoryScreen } from './components/InventoryScreen';
-import { CustomerScreen } from './components/CustomerScreen';
-import { StockScreen } from './components/StockScreen';
-import { LaporanScreen } from './components/reports/LaporanScreen';
-import { ShiftScreen } from './components/ShiftScreen';
-import { AgentScreen } from './components/AgentScreen';
-import { SpkScreen } from './components/SpkScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { AiAssistant } from './components/AiAssistant';
 
@@ -29,10 +21,8 @@ import { BackendErrorBanner } from './components/BackendErrorBanner';
 import { BackendDiagnosticsModal } from './components/BackendDiagnosticsModal';
 import { LocalDatabaseSyncModal } from './components/modals/LocalDatabaseSyncModal';
 import { LandingPage } from './components/landing/LandingPage';
-import { LandingPageEditorScreen } from './components/LandingPageEditorScreen';
-import { MarketingScreen } from './components/MarketingScreen';
-import { InvoiceScreen } from './components/InvoiceScreen';
-import { TaxScreen } from './components/tax/TaxScreen';
+import { WriteWarningBanner } from './components/WriteWarningBanner';
+import { ScreenLoadingBoundary } from './components/ScreenLoadingBoundary';
 import { fetchBackendDiagnostics } from './utils/backendDiagnostics';
 import { persistSnapshotToIndexedDb, initAutoDatabaseSync } from './utils/localDatabase';
 import {
@@ -151,6 +141,12 @@ import {
   getStoredAssetAdjustments,
   saveStoredAssetAdjustments
 } from './utils/storage';
+import { saveStoredAiSettings, saveStoredAiChatMessages, saveStoredUserMentions, saveStoredPrintingRejects } from './utils/storage';
+import type { FixedAsset } from './utils/fixedAssets';
+import { FIXED_ASSETS_UPDATED_EVENT, readStoredFixedAssets, writeStoredFixedAssets } from './utils/fixedAssetClient';
+import { saveStoredOpenAccountConfigs } from './utils/openAccountStorage';
+import { saveStoredReconciliationRuns } from './utils/reconciliationStorage';
+import { startSharedFolderCloudSync } from './utils/sharedFolderAccess';
 import {
   FinancialSettings,
   getStoredFinancialSettings,
@@ -161,6 +157,7 @@ import {
   refreshPocketBaseAuth,
   onSyncStatusChange,
   seedDatabaseIfEmpty,
+  hasDashboardSession,
   subscribeProducts,
   saveProductCloud,
   deleteProductCloud,
@@ -181,6 +178,16 @@ import {
   saveShiftCloud,
   deleteShiftCloud,
   subscribeStoreInfo,
+  subscribeFinancialSettings,
+  subscribeAiSettings,
+  subscribeOpenAccountConfigs,
+  subscribeTaxpayerProfile,
+  subscribeTaxAnnualReturns,
+  subscribeTaxMonthlyBillings,
+  subscribeReconciliationRuns,
+  subscribePrintingRejects,
+  subscribeAiChatMessages,
+  subscribeUserMentions,
   saveStoreInfoCloud,
   subscribeActiveShift,
   saveActiveShiftCloud,
@@ -196,6 +203,7 @@ import {
   saveBatchStockTransactionsCloud,
   deleteStockTransactionCloud,
   subscribeAssetAdjustments,
+  subscribeFixedAssets,
   saveAssetAdjustmentCloud,
   saveBatchAssetAdjustmentsCloud,
   subscribeSuppliers,
@@ -236,7 +244,7 @@ import {
   adjustmentsFromCostEdit,
   adjustmentsFromStockDiff
 } from './utils/assetAdjustments';
-import { applyTaxYearsFromCloud } from './utils/taxStorage';
+import { applyTaxYearsFromCloud, saveStoredTaxpayerProfile, saveStoredAnnualReturns, saveStoredMonthlyBillings } from './utils/taxStorage';
 import { applyAccountChartFromCloud, applyEntityRegistryFromCloud } from './utils/entityStorage';
 import { applyLedgerEntriesFromCloud } from './utils/ledgerStorage';
 
@@ -261,6 +269,19 @@ function syncInvoiceIdentityFromStore(store: {
     }
   });
 }
+
+const PosScreen = React.lazy(() => import('./components/PosScreen').then((m) => ({ default: m.PosScreen })));
+const InventoryScreen = React.lazy(() => import('./components/InventoryScreen').then((m) => ({ default: m.InventoryScreen })));
+const CustomerScreen = React.lazy(() => import('./components/CustomerScreen').then((m) => ({ default: m.CustomerScreen })));
+const StockScreen = React.lazy(() => import('./components/StockScreen').then((m) => ({ default: m.StockScreen })));
+const LaporanScreen = React.lazy(() => import('./components/reports/LaporanScreen').then((m) => ({ default: m.LaporanScreen })));
+const ShiftScreen = React.lazy(() => import('./components/ShiftScreen').then((m) => ({ default: m.ShiftScreen })));
+const AgentScreen = React.lazy(() => import('./components/AgentScreen').then((m) => ({ default: m.AgentScreen })));
+const SpkScreen = React.lazy(() => import('./components/SpkScreen').then((m) => ({ default: m.SpkScreen })));
+const LandingPageEditorScreen = React.lazy(() => import('./components/LandingPageEditorScreen').then((m) => ({ default: m.LandingPageEditorScreen })));
+const MarketingScreen = React.lazy(() => import('./components/MarketingScreen').then((m) => ({ default: m.MarketingScreen })));
+const InvoiceScreen = React.lazy(() => import('./components/InvoiceScreen').then((m) => ({ default: m.InvoiceScreen })));
+const TaxScreen = React.lazy(() => import('./components/tax/TaxScreen').then((m) => ({ default: m.TaxScreen })));
 
 export default function App() {
   // Authentication State
@@ -519,6 +540,9 @@ export default function App() {
   const [activityLogs, setActivityLogs] = useState<UserActivityLog[]>(getStoredActivityLogs);
   const [invoices, setInvoices] = useState<Invoice[]>(getStoredInvoices);
   const [assetAdjustments, setAssetAdjustments] = useState<AssetAdjustment[]>(getStoredAssetAdjustments);
+  const [fixedAssets, setFixedAssets] = useState<FixedAsset[]>(readStoredFixedAssets);
+  // true hanya setelah daftar aset tetap benar-benar terbaca dari server.
+  const [fixedAssetsReady, setFixedAssetsReady] = useState(false);
 
   // Salinan produk terbaru untuk handler yang perlu membandingkan keadaan sebelum/sesudah
   // tanpa bergantung pada waktu eksekusi updater React.
@@ -661,6 +685,7 @@ export default function App() {
     deleteSupplierCloud(supplierId).catch(console.error);
   };
 
+  // DATA-PRESERVATION-V1: penyesuaian ini hanya dari aksi operator, bukan saat aplikasi dibuka.
   const syncAgentsToCustomers = (
     agentList: Agent[],
     currentCustomers: Customer[],
@@ -739,19 +764,11 @@ export default function App() {
     }
 
     // Case 3: Standard alignment pass for ALL agents in agentList
-    const activeAgentPhones = new Set<string>();
-    const activeAgentDigits = new Set<string>();
-    const activeAgentNames = new Set<string>();
-
     agentList.forEach((ag) => {
       if (!ag.name || !ag.name.trim()) return;
       const cleanName = ag.name.trim();
       const cleanPhone = (ag.phone || '').trim();
       const cleanDigits = cleanPhone.replace(/[^0-9]/g, '');
-
-      if (cleanPhone) activeAgentPhones.add(cleanPhone);
-      if (cleanDigits) activeAgentDigits.add(cleanDigits);
-      activeAgentNames.add(cleanName.toLowerCase());
 
       // Find all matching customer records
       const matchingIndices: number[] = [];
@@ -788,17 +805,6 @@ export default function App() {
           hasChanges = true;
         }
 
-        // If duplicate customer entries exist for this agent, purge the excess duplicates
-        if (matchingIndices.length > 1) {
-          const duplicates = matchingIndices.slice(1).map((i) => updatedCusts[i]);
-          if (writeToCloud) {
-            duplicates.forEach((dup) => {
-              deleteCustomerCloud(dup.id).catch(console.error);
-            });
-          }
-          updatedCusts = updatedCusts.filter((c) => !duplicates.some((d) => d.id === c.id));
-          hasChanges = true;
-        }
       } else {
         const custId = cleanDigits || cleanPhone || `cust_agen_${ag.id || Date.now()}`;
         const newCust: Customer = {
@@ -818,31 +824,6 @@ export default function App() {
         hasChanges = true;
       }
     });
-
-    // Case 4: General cleanup for orphaned AGEN customers
-    if (agentList.length > 0) {
-      const orphanedCusts: Customer[] = [];
-      updatedCusts = updatedCusts.filter((c) => {
-        if (c.categoryId === agenCatId) {
-          const cPhone = (c.phone || '').trim();
-          const cDigits = cPhone.replace(/[^0-9]/g, '');
-          const matchPhone = (cPhone && activeAgentPhones.has(cPhone)) || (cDigits && activeAgentDigits.has(cDigits));
-          const matchName = c.name && activeAgentNames.has(c.name.trim().toLowerCase());
-          if (!matchPhone && !matchName) {
-            orphanedCusts.push(c);
-            hasChanges = true;
-            return false;
-          }
-        }
-        return true;
-      });
-
-      if (writeToCloud) {
-        orphanedCusts.forEach((c) => {
-          deleteCustomerCloud(c.id).catch(console.error);
-        });
-      }
-    }
 
     if (hasChanges) {
       const sorted = updatedCusts.sort((a, b) =>
@@ -878,13 +859,6 @@ export default function App() {
     });
     saveAgentCloud(toSave).catch(console.error);
   };
-
-  // Continuous synchronization of Agents into Customers list
-  useEffect(() => {
-    if (agents.length > 0 && categories.length > 0) {
-      syncAgentsToCustomers(agents, customers, undefined, undefined, undefined, true);
-    }
-  }, [agents, categories, customers.length]);
 
   const handleDeleteAgent = (agentId: string) => {
     let deletedAgent: Agent | undefined;
@@ -927,14 +901,6 @@ export default function App() {
 
   // Auto-sync with PocketBase Cloud Database
   useEffect(() => {
-    let isMounted = true;
-
-    const handleQuotaExceededEvent = () => {
-      if (isMounted) setIsCloudConnected(false);
-    };
-    if (typeof window !== 'undefined') {
-      window.addEventListener('app:quota-exceeded', handleQuotaExceededEvent);
-    }
 
     // Status koneksi realtime + antrean tulis adalah satu-satunya sumber benar;
     // health check server saja tidak membuktikan browser tersambung ke PocketBase.
@@ -945,7 +911,8 @@ export default function App() {
 
     // Test connection & seed database if initial empty
     testPocketBaseConnection();
-    seedDatabaseIfEmpty();
+    void seedDatabaseIfEmpty().catch((error: unknown) =>
+      console.error('[PocketBase] Data awal belum disiapkan:', error));
 
     // 1. Subscribe Products
     const unsubProducts = subscribeProducts((cloudProducts) => {
@@ -998,16 +965,14 @@ export default function App() {
     // 4. Subscribe Customers
     const unsubCustomers = subscribeCustomers((cloudCustomers) => {
       if (cloudCustomers) {
-        const sanitizedCusts = cloudCustomers
-          .filter((c) => !['081398765432', '085712345678'].includes(c.id) && !c.name.includes('(Studio Kreasi)') && !c.name.includes('Dewi Lestari'))
-          .map((c) => {
-            let catId = c.categoryId;
-            if (!catId || catId === 'cat_retail' || catId === 'retail' || catId === 'RETAIL') {
-              catId = 'cat_umum';
-              return { ...c, categoryId: catId };
-            }
-            return c;
-          });
+        const sanitizedCusts = cloudCustomers.map((c) => {
+          let catId = c.categoryId;
+          if (!catId || catId === 'cat_retail' || catId === 'retail' || catId === 'RETAIL') {
+            catId = 'cat_umum';
+            return { ...c, categoryId: catId };
+          }
+          return c;
+        });
 
         const sorted = [...sanitizedCusts].sort((a, b) =>
           (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base', numeric: true })
@@ -1083,6 +1048,29 @@ export default function App() {
       }
     });
 
+    const unsubFinancialSettings = subscribeFinancialSettings((settings) => {
+      if (!settings) return;
+      setFinancialSettings(settings);
+      saveStoredFinancialSettings(settings, true);
+    });
+    const unsubAiSettings = subscribeAiSettings((settings) => {
+      if (settings) saveStoredAiSettings(settings, true);
+    });
+    const unsubOpenAccountConfigs = subscribeOpenAccountConfigs(saveStoredOpenAccountConfigs);
+    const unsubTaxpayer = subscribeTaxpayerProfile((profile) => {
+      if (profile) saveStoredTaxpayerProfile(profile, true);
+    });
+    const unsubTaxReturns = subscribeTaxAnnualReturns(saveStoredAnnualReturns);
+    const unsubTaxBillings = subscribeTaxMonthlyBillings((billings) => {
+      if (billings) saveStoredMonthlyBillings(billings, true);
+    });
+    const unsubReconciliation = subscribeReconciliationRuns(saveStoredReconciliationRuns);
+    const unsubPrintingRejects = subscribePrintingRejects(saveStoredPrintingRejects);
+    const unsubAiMessages = subscribeAiChatMessages(saveStoredAiChatMessages);
+    const unsubMentions = subscribeUserMentions(
+      () => currentUserRef.current?.username || '', saveStoredUserMentions);
+    const unsubSharedFolder = startSharedFolderCloudSync();
+
     // 10. Subscribe Active Shift
     const unsubActiveShift = subscribeActiveShift((cloudActiveShift) => {
       setActiveShift(cloudActiveShift);
@@ -1107,6 +1095,15 @@ export default function App() {
       }
     });
 
+    // 11b. Aset tetap (tab Stok -> Penambahan Aset). Tanda siap hanya dari snapshot server.
+    const unsubFixedAssets = subscribeFixedAssets((cloudFixedAssets) => {
+      setFixedAssets(cloudFixedAssets);
+      setFixedAssetsReady(true);
+      writeStoredFixedAssets(cloudFixedAssets);
+    });
+    const handleFixedAssetsMirror = () => setFixedAssets(readStoredFixedAssets());
+    window.addEventListener(FIXED_ASSETS_UPDATED_EVENT, handleFixedAssetsMirror);
+
     // 12. Subscribe Suppliers
     const unsubSuppliers = subscribeSuppliers((cloudSuppliers) => {
       if (cloudSuppliers) {
@@ -1118,9 +1115,8 @@ export default function App() {
     // 13. Subscribe Agents
     const unsubAgents = subscribeAgents((cloudAgents) => {
       if (cloudAgents) {
-        const filteredAgents = cloudAgents.filter(a => !['agent_1', 'agent_2'].includes(a.id) && !a.name.includes('Studio Kreasi') && !a.name.includes('Mitra Advertising'));
-        setAgents(filteredAgents);
-        saveStoredAgents(filteredAgents);
+        setAgents(cloudAgents);
+        saveStoredAgents(cloudAgents);
       }
     });
 
@@ -1240,11 +1236,12 @@ export default function App() {
     }, 30000);
 
     return () => {
-      isMounted = false;
       clearInterval(cleanupInterval);
       unsubSyncStatus();
       unsubProducts();
       unsubAssetAdjustments();
+      unsubFixedAssets();
+      window.removeEventListener(FIXED_ASSETS_UPDATED_EVENT, handleFixedAssetsMirror);
       unsubCategories();
       unsubCustCategories();
       unsubCustomers();
@@ -1253,6 +1250,17 @@ export default function App() {
       unsubTx();
       unsubShifts();
       unsubStore();
+      unsubFinancialSettings();
+      unsubAiSettings();
+      unsubOpenAccountConfigs();
+      unsubTaxpayer();
+      unsubTaxReturns();
+      unsubTaxBillings();
+      unsubReconciliation();
+      unsubPrintingRejects();
+      unsubAiMessages();
+      unsubMentions();
+      unsubSharedFolder();
       unsubActiveShift();
       unsubStockTx();
       unsubSuppliers();
@@ -2612,7 +2620,9 @@ export default function App() {
       </div>
 
       {/* Main Content Body */}
+      <WriteWarningBanner />
       <main className="flex-1 w-full pt-2 print:pt-0 print:p-0 print:m-0">
+        <ScreenLoadingBoundary key={currentTab}>
         {currentTab === 'pos' && (
           <PosScreen
             cartItems={cartItems}
@@ -2671,6 +2681,8 @@ export default function App() {
             onAddBatchStockTransactions={handleAddBatchStockTransactions}
             onUpdateProductStockAndCost={handleUpdateProductStockAndCost}
             onUpdateBatchProductStockAndCost={handleUpdateBatchProductStockAndCost}
+            fixedAssets={fixedAssets}
+            fixedAssetsReady={fixedAssetsReady}
           />
         )}
 
@@ -2716,6 +2728,8 @@ export default function App() {
             transactions={transactions}
             stockTransactions={stockTransactions}
             assetAdjustments={assetAdjustments}
+            fixedAssets={fixedAssets}
+            fixedAssetsReady={fixedAssetsReady}
             invoices={invoices}
             storeName={storeInfo.storeName}
             isStoreOnline={storeInfo.storeStatus === 'ONLINE'}
@@ -2846,6 +2860,7 @@ export default function App() {
         {currentTab === 'marketing' && (userRole === 'DEVELOPER' || userRole === 'ADMIN' || userRole === 'OWNER') && (
           <MarketingScreen />
         )}
+        </ScreenLoadingBoundary>
       </main>
 
       {/* Startup & Re-open Cashier & Shift Gate Modal */}

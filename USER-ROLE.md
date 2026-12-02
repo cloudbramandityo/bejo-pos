@@ -59,7 +59,8 @@ menilai hasil boolean; tipe `nilai` membandingkan teks yang dikembalikan
 | Buka tab Katalog | canViewCatalog | ya/tidak | ya | ya | ya | tidak | tidak | ya |
 | Ubah isi Katalog (tambah, ubah, kelola kategori) | canEditCatalog | ya/tidak | ya | ya | ya | tidak | tidak | tidak |
 | Buka tab Laporan | canViewSalesReport | ya/tidak | ya | ya | ya | tidak | tidak | ya |
-| Lihat menu Laporan Keuangan & Rekonsiliasi | canViewAllReportMenus | ya/tidak | ya | ya | ya | tidak | tidak | tidak |
+| Lihat menu Laporan Keuangan, Rekonsiliasi & Laporan Aset | canViewAllReportMenus | ya/tidak | ya | ya | ya | tidak | tidak | tidak |
+| Catat aset tetap baru (tab Stok) | canManageFixedAssets | ya/tidak | ya | ya | ya | tidak | tidak | tidak |
 | Unduh dokumen blueprint | canDownloadBlueprint | ya/tidak | ya | tidak | tidak | tidak | tidak | tidak |
 | Baca modul Jurnal | canReadJournal | ya/tidak | ya | ya | ya | tidak | tidak | tidak |
 | Simpan modul Jurnal | canWriteJournal | ya/tidak | ya | tidak | tidak | tidak | tidak | tidak |
@@ -79,7 +80,7 @@ penjaga yang sama (seksi C, D, dan G):
 - **Hapus produk tetap hanya DEVELOPER**, walau ADMIN/OWNER boleh mengubah isi
   katalog.
 - **Laporan untuk SPK = hanya menu Laporan Penjualan.** Laporan Keuangan,
-  Rekonsiliasi, dan Jurnal tidak dipasang di daftar menu; sub-tab yang tidak
+  Rekonsiliasi, Laporan Aset, dan Jurnal tidak dipasang di daftar menu; sub-tab yang tidak
   diizinkan tidak pernah ter-render.
 - **Seluruh format laporan terbuka untuk SPK**: Harian, Mingguan, Bulanan,
   Semua Waktu, plus pemilih tanggal/bulan/tahun. Yang digerbang wewenang hanya
@@ -91,6 +92,8 @@ penjaga yang sama (seksi C, D, dan G):
 Gerbang di atas ada di sisi tampilan. Yang benar-benar diperiksa server:
 manajemen akun (`requireManageRole`: DEVELOPER/ADMIN/OWNER), profil mandiri,
 rute Jurnal (baca: DEVELOPER/OWNER/ADMIN; tulis: DEVELOPER), dan unduhan
-blueprint (`server/blueprintApi.ts`: 401 tanpa sesi, 403 untuk peran lain).
+blueprint (`server/blueprintApi.ts`: 401 tanpa sesi, 403 untuk peran lain),
+dan pencatatan aset tetap (`server/fixedAssetsApi.ts`: 401 tanpa sesi, 403 untuk
+peran di luar `canManageFixedAssets`; koleksi `fixed_assets` hanya bisa ditulis server).
 Hak tulis data operasional ke PocketBase belum ditegakkan server — jangan
 menyebut daftar ini sebagai pengamanan.

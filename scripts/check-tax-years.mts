@@ -252,7 +252,7 @@ check(
 );
 check('G6 server hanya ditulis bila data bukan kiriman server', /if \(!fromCloud\)[\s\S]{0,220}saveTaxYearsCloud/.test(storageSource));
 check('G7 berkas aturan tahun tidak menggantung ke koneksi server', !/pocketbaseBackend/.test(read('src/utils/taxYears.ts')));
-check('G8 tahun baru yang diaktifkan langsung punya tab isian', /ensureTaxYearsSeeded\(\)/.test(storageSource) && /saveStoredMonthlyBillings\(billings\)/.test(storageSource));
+check('G8 tahun baru disiapkan tanpa memantulkan kiriman server', /ensureTaxYearsSeeded\(fromCloud\)/.test(storageSource) && /saveStoredMonthlyBillings\(billings, fromCloud\)/.test(storageSource));
 
 /* ---------------------------------------------------------------- */
 /*  H. tidak ada angka yang dikarang di Riwayat Pelaporan             */

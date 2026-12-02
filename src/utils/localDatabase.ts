@@ -41,7 +41,8 @@ import {
   getStoredMachines,
   saveStoredMachines
 } from './storage';
-import { generateBackupPayload, restoreBackupToStorage } from './backupUtils';
+import { generateBackupPayload, prepareBackupPayload, restoreBackupToStorage } from './backupUtils';
+import { flushPendingWrites, getSyncStatus } from '../backend/pocketbaseBackend';
 
 export type LocalDbSyncMode = 'HYBRID_REALTIME' | 'OFFLINE_ONLY' | 'CLOUD_PRIORITY';
 export type LocalDbEngineType = 'INDEXED_DB' | 'LOCAL_DIRECTORY_LAN' | 'REST_LAN_SERVER';
@@ -283,7 +284,8 @@ export async function persistSnapshotToIndexedDb(): Promise<boolean> {
 
     const tx = db.transaction(allStores, 'readwrite');
 
-    // 1. Save master snapshot
+    // 1. Save master snapshot. Salinan ini tidak memuat foto aset tetap; payload
+    //    membawa completeness.complete=false supaya tidak dianggap cadangan lengkap.
     const snapshotStore = tx.objectStore('db_snapshots');
     snapshotStore.put({
       id: 'latest_master_snapshot',
@@ -430,10 +432,15 @@ export function clearOutboxQueue(): void {
  */
 export async function performFullDualSync(): Promise<{ success: boolean; message: string; timestamp: number }> {
   try {
-    await persistSnapshotToIndexedDb();
+    const mirrored = await persistSnapshotToIndexedDb();
+    if (!mirrored) {
+      return { success: false, message: 'Cadangan perangkat belum dapat ditulis. Periksa ruang penyimpanan.', timestamp: Date.now() };
+    }
+    await flushPendingWrites();
+    const status = getSyncStatus();
     const now = Date.now();
     saveLocalDatabaseConfig({
-      lastSyncTimestamp: now,
+      lastSyncTimestamp: status.lastSyncAt,
       lastLocalWriteTimestamp: now
     });
 
@@ -442,8 +449,12 @@ export async function performFullDualSync(): Promise<{ success: boolean; message
     }
 
     return {
-      success: true,
-      message: 'Database Lokal dan Cloud berhasil disinkronkan secara real-time!',
+      success: status.realtimeConnected && status.pendingWrites === 0,
+      message: status.pendingWrites > 0
+        ? `Cadangan perangkat diperbarui. Masih ada ${status.pendingWrites} perubahan belum terkirim.`
+        : status.realtimeConnected
+          ? 'Cadangan perangkat diperbarui. Antrean kirim kosong.'
+          : 'Cadangan perangkat diperbarui, tetapi server belum tersambung.',
       timestamp: now
     };
   } catch (err: any) {
@@ -456,10 +467,12 @@ export async function performFullDualSync(): Promise<{ success: boolean; message
 }
 
 /**
- * Triggers a direct file download of the full JSON database snapshot (Optional manual export)
+ * Unduh berkas cadangan lengkap. Daftar aset tetap dan foto aslinya diambil dari
+ * server; bila server tidak terjangkau fungsi ini melempar galat dan tidak ada
+ * berkas yang dibuat (salinan perangkat tidak lengkap, jadi tidak diunduhkan).
  */
-export function exportLocalDatabaseToFile(): void {
-  const payload = generateBackupPayload();
+export async function exportLocalDatabaseToFile(): Promise<void> {
+  const payload = await prepareBackupPayload();
   const config = getLocalDatabaseConfig();
   const dateStr = new Date().toISOString().split('T')[0];
   const fileName = config.databaseFileName || `bejo_pos_database_backup_${dateStr}.json`;
@@ -492,12 +505,8 @@ export function initAutoDatabaseSync(): () => void {
 
   // 2. Periodic background mirror heartbeat (every 15 seconds)
   const heartbeatInterval = setInterval(() => {
-    persistSnapshotToIndexedDb().catch(console.warn);
-    const now = Date.now();
-    saveLocalDatabaseConfig({
-      lastSyncTimestamp: now,
-      lastLocalWriteTimestamp: now
-    });
+    void persistSnapshotToIndexedDb().catch((error: unknown) =>
+      console.error('[Cadangan] Salinan perangkat belum diperbarui:', error));
   }, 15000);
 
   // 3. Online reconnect trigger: auto-flush & sync instantly

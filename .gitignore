@@ -3,6 +3,11 @@ node_modules/
 dist/
 backups/
 .env
+.env.*.local
+.development-data/
+.development-pocketbase/
+test-results/
+playwright-report/
 # File password hasil rotasi (plaintext sementara, jangan di-commit)
 secrets/
 *.log

@@ -487,13 +487,13 @@ console.log('H. Penjaga audit 2026-11-07: outbox jujur, lookup gagal, tabrakan a
 
 check('outbox: gagal persist tidak boleh diakui sebagai antrean (H2)', () => {
   assert.match(backend, /function writeOutbox\(entries: OutboxEntry\[\]\): boolean/);
-  assert.match(backend, /function enqueueOutbox\(entry: Omit<OutboxEntry, 'id' \| 'timestamp'>\): boolean/);
-  // kuota penuh: memangkas entri tertua dan melaporkan kejadian kuota
-  assert.match(backend, /persisted = persisted\.slice\(1\)/);
+  assert.match(backend, /async function enqueueOutbox\(entry: Omit<OutboxEntry, 'id' \| 'timestamp'>\): Promise<boolean>/);
+  // Kuota penuh: pertahankan antrean lama dan laporkan kegagalan.
+  assert.doesNotMatch(backend, /persisted = persisted\.slice\(1\)|entries\.slice\(-MAX_OUTBOX_ENTRIES\)/);
+  assert.match(backend, /planPendingWrite\(/);
   assert.match(backend, /app:quota-exceeded/);
-  // guardNetworkWrite menandai kegagalan persist dan status layar mengikutinya
-  assert.match(backend, /caught\.outboxPersistFailed = true/);
-  assert.match(backend, /isRetryableWriteError\(err\) && !err\?\.outboxPersistFailed/);
+  assert.match(backend, /throw new CloudWriteFailure\(caught, true\)/);
+  assert.match(backend, /err instanceof CloudWriteFailure && err\.queuedForRetry/);
   // tidak ada lagi writeOutbox yang menelan gagal lalu mengaku berhasil
   const writeOutboxBody = backend.slice(
     backend.indexOf('function writeOutbox('),
@@ -511,9 +511,9 @@ check('findByAppId melempar gangguan, bukan mengembalikan null (H3)', () => {
 });
 
 check('penjualan baru membandingkan isi sebelum memperbarui record server (H4)', () => {
-  assert.match(backend, /async function upsertNewSale\(tx: Transaction\): Promise<string>/);
+  assert.match(backend, /async function upsertNewSale\(tx: Partial<Transaction> & \{ id: string \}\): Promise<string>/);
   assert.match(backend, /txSignature\(existingContent\) !== txSignature\(tx\)/);
-  assert.match(backend, /async function nextFreeServerReceiptId\(tx: Transaction\): Promise<string \| null>/);
+  assert.match(backend, /async function nextFreeServerReceiptId\(tx: \{ id: string \}\): Promise<string \| null>/);
   assert.match(backend, /saleSignature\(/);
   // mode existing untuk edit/restore; penjualan baru lewat penjaga tabrakan
   assert.match(backend, /mode: 'new' \| 'existing' = 'new'/);

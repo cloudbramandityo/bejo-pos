@@ -46,6 +46,7 @@ import {
   resolveAgentForUser
 } from './agentMapping';
 import { sanitizeProductItem } from './stockUtils';
+import { saveAiSettingsCloud } from '../backend/pocketbaseBackend';
 
 const STORAGE_KEYS = {
   PRODUCTS: 'bejo_pos_products_v1',
@@ -1868,7 +1869,7 @@ export function getStoredAiSettings(): BejoAiSettings {
   }
 }
 
-export function saveStoredAiSettings(settings: BejoAiSettings): void {
+export function saveStoredAiSettings(settings: BejoAiSettings, fromCloud = false): void {
   try {
     localStorage.setItem('bejo_ai_settings', JSON.stringify(settings));
     if (typeof window !== 'undefined') {
@@ -1877,6 +1878,8 @@ export function saveStoredAiSettings(settings: BejoAiSettings): void {
   } catch (e) {
     console.error('Failed to save AI Settings', e);
   }
+  if (!fromCloud) void saveAiSettingsCloud(settings).catch((error: unknown) =>
+    console.error('[AI] Pengaturan belum terkirim:', error));
 }
 
 

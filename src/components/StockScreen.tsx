@@ -31,6 +31,8 @@ import {
   formatStockDisplay
 } from '../utils/stockUtils';
 import { isStockEligibleProduct } from '../utils/productFilters';
+import type { FixedAsset } from '../utils/fixedAssets';
+import { FixedAssetEntry } from './FixedAssetEntry';
 
 export interface StockItemRow {
   productId: string;
@@ -48,6 +50,8 @@ export interface StockItemRow {
 
 interface StockScreenProps {
   products: Product[];
+  fixedAssets?: FixedAsset[];
+  fixedAssetsReady?: boolean;
   suppliers: Supplier[];
   agents: Agent[];
   productCategories?: ProductCategoryItem[];
@@ -59,6 +63,8 @@ interface StockScreenProps {
 
 export const StockScreen: React.FC<StockScreenProps> = ({
   products,
+  fixedAssets = [],
+  fixedAssetsReady = false,
   suppliers,
   agents,
   productCategories = [],
@@ -68,6 +74,7 @@ export const StockScreen: React.FC<StockScreenProps> = ({
   onUpdateBatchProductStockAndCost,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<'pembelian' | 'pengambilan'>('pembelian');
+  const [showAssets, setShowAssets] = useState(false);
 
   // Transaction header states
   const [selectedSupplierName, setSelectedSupplierName] = useState('');
@@ -531,20 +538,22 @@ export const StockScreen: React.FC<StockScreenProps> = ({
         <div>
           <h2 className="text-xl font-black tracking-tight text-slate-900 flex items-center gap-2">
             <Package className="w-6 h-6 text-indigo-600" />
-            Kelola Stok Bahan & Produk
+            {showAssets ? 'Kelola Aset Toko' : 'Kelola Stok Bahan & Produk'}
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Pilih tanggal, lalu masukkan beberapa produk sekaligus dalam satu catatan stok masuk/keluar.
+            {showAssets
+              ? 'Catat aset dan peralatan yang dimiliki toko.'
+              : 'Pilih tanggal, lalu masukkan beberapa produk sekaligus dalam satu catatan stok masuk/keluar.'}
           </p>
         </div>
 
         {/* Sub Navigation Tabs */}
-        <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200 shadow-xs">
+        <div className="flex flex-wrap bg-slate-100 p-1 rounded-xl border border-slate-200 shadow-xs">
           <button
             type="button"
-            onClick={() => handleTabChange('pembelian')}
+            onClick={() => { if (!showAssets || activeSubTab !== 'pembelian') handleTabChange('pembelian'); setShowAssets(false); }}
             className={`px-4 py-2 rounded-lg font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer ${
-              activeSubTab === 'pembelian'
+              !showAssets && activeSubTab === 'pembelian'
                 ? 'bg-white text-[#1e295d] shadow-xs ring-1 ring-slate-200/60'
                 : 'text-slate-600 hover:text-slate-950'
             }`}
@@ -554,9 +563,9 @@ export const StockScreen: React.FC<StockScreenProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => handleTabChange('pengambilan')}
+            onClick={() => { if (!showAssets || activeSubTab !== 'pengambilan') handleTabChange('pengambilan'); setShowAssets(false); }}
             className={`px-4 py-2 rounded-lg font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer ${
-              activeSubTab === 'pengambilan'
+              !showAssets && activeSubTab === 'pengambilan'
                 ? 'bg-white text-[#1e295d] shadow-xs ring-1 ring-slate-200/60'
                 : 'text-slate-600 hover:text-slate-950'
             }`}
@@ -564,11 +573,21 @@ export const StockScreen: React.FC<StockScreenProps> = ({
             <TrendingDown className="w-3.5 h-3.5 text-rose-600" />
             Pengambilan Bahan
           </button>
+          <button
+            type="button"
+            onClick={() => setShowAssets(true)}
+            className={`px-4 py-2 rounded-lg font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer ${
+              showAssets ? 'bg-white text-[#1e295d] shadow-xs ring-1 ring-slate-200/60' : 'text-slate-600 hover:text-slate-950'
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5 text-indigo-600" />
+            Penambahan Aset
+          </button>
         </div>
       </div>
 
       {/* Visual Notifications */}
-      {successMessage && (
+      {!showAssets && successMessage && (
         <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-start gap-3 text-emerald-800 text-xs font-semibold animate-in zoom-in-95 shadow-xs">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
           <div className="space-y-0.5">
@@ -578,7 +597,7 @@ export const StockScreen: React.FC<StockScreenProps> = ({
         </div>
       )}
 
-      {errorMessage && (
+      {!showAssets && errorMessage && (
         <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex items-start gap-3 text-rose-800 text-xs font-semibold animate-in zoom-in-95 shadow-xs">
           <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
           <div>
@@ -588,7 +607,10 @@ export const StockScreen: React.FC<StockScreenProps> = ({
       )}
 
       {/* Main Layout Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div hidden={!showAssets}>
+        <FixedAssetEntry assets={fixedAssets} ready={fixedAssetsReady} />
+      </div>
+      <div className={showAssets ? 'hidden' : 'grid grid-cols-1 lg:grid-cols-12 gap-6'}>
         {/* Left Column: Header Info & Item Selector (5 cols) */}
         <div className="lg:col-span-5 space-y-5">
           {/* Card 1: Setup Informasi Transaksi */}
@@ -1220,7 +1242,7 @@ export const StockScreen: React.FC<StockScreenProps> = ({
         </div>
       </div>
       {/* Custom Price Change Warning Modal */}
-      {showPriceWarningModal && (
+      {!showAssets && showPriceWarningModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4 animate-in zoom-in-95 duration-200">
             <div className="flex items-start gap-3">

@@ -66,6 +66,7 @@ import {
   restoreBackupToStorage,
   restoreBackupToCloud,
   payloadDomainCounts,
+  incompleteBackupNotice,
   PosBackupPayload,
 } from '../utils/backupUtils';
 import {
@@ -814,17 +815,19 @@ export const CustomerScreen: React.FC<CustomerScreenProps> = ({
     }
   };
 
-  const handleDownloadBackup = () => {
+  const handleDownloadBackup = async () => {
     try {
-      const res = downloadBackupJSON(storeInfo?.name);
+      setBackupToastMsg('Menyiapkan berkas cadangan...');
+      const res = await downloadBackupJSON(storeInfo?.name);
       const c = res.summary.counts;
       setBackupToastMsg(
         `Cadangan diunduh: ${res.fileName}. Berisi ${res.summary.totalRecords} data, termasuk ${c.products} produk dan ${c.transactions} transaksi.`
       );
       setTimeout(() => setBackupToastMsg(null), 5000);
     } catch (e) {
-      setBackupToastMsg('Gagal mengunduh berkas cadangan.');
-      setTimeout(() => setBackupToastMsg(null), 5000);
+      const reason = e instanceof Error && e.message ? ` ${e.message}` : '';
+      setBackupToastMsg(`Berkas cadangan belum dibuat.${reason}`);
+      setTimeout(() => setBackupToastMsg(null), 8000);
     }
   };
 
@@ -4571,6 +4574,13 @@ export const CustomerScreen: React.FC<CustomerScreenProps> = ({
                       </p>
                     </div>
                   </div>
+
+                  {incompleteBackupNotice(restorePendingPayload) && (
+                    <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl flex items-start gap-3">
+                      <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                      <p className="text-xs text-red-800 leading-relaxed">{incompleteBackupNotice(restorePendingPayload)}</p>
+                    </div>
+                  )}
 
                   {isRestoringBackup && (
                     <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-xl space-y-2">

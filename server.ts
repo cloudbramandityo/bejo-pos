@@ -4,7 +4,8 @@ import path from "path";
 import http from "http";
 import crypto from "crypto";
 import { GoogleGenAI } from "@google/genai";
-import dotenv from "dotenv";
+import { loadRuntimeEnvironment } from "./server/runtimeEnvironment";
+import { registerRequestBodyLimits } from "./server/requestBodyLimits";
 import { registerMarketingRoutes } from "./server/marketingApi";
 import { registerJournalRoutes } from "./server/journalApi";
 import { registerDevAuthRoutes } from "./server/devAuth";
@@ -19,9 +20,10 @@ import {
 } from "./server/landingApi";
 import { registerBrandingRoutes } from "./server/brandingApi";
 import { registerBlueprintRoutes } from "./server/blueprintApi";
+import { registerFixedAssetRoutes } from "./server/fixedAssetsApi";
 import { APP_NAME, APP_VERSION } from "./src/config/brand";
 
-dotenv.config();
+loadRuntimeEnvironment();
 
 const app = express();
 const server = http.createServer(app);
@@ -182,6 +184,7 @@ const PRIVATE_API_PREFIXES = [
   '/api/pocketbase/session',
   '/api/users',
   '/api/blueprint',
+  '/api/fixed-assets',
 ];
 
 function isPrivateApiPath(pathname: string): boolean {
@@ -236,7 +239,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "100mb" }));
+registerRequestBodyLimits(app);
 
 // Initialize GoogleGenAI client according to official guidelines
 const ai = new GoogleGenAI({
@@ -1085,8 +1088,9 @@ interface ServerInvoice {
 }
 
 // In-memory invoice store with persistent disk fallback
-const INVOICES_DATA_FILE = path.join(process.cwd(), 'data', 'invoices_db.json');
-const INVOICE_STORE_IDENTITY_FILE = path.join(process.cwd(), 'data', 'invoice_store_identity.json');
+const runtimeDataDir = path.join(process.cwd(), process.env.NODE_ENV === 'production' ? 'data' : '.development-data');
+const INVOICES_DATA_FILE = path.join(runtimeDataDir, 'invoices_db.json');
+const INVOICE_STORE_IDENTITY_FILE = path.join(runtimeDataDir, 'invoice_store_identity.json');
 
 let serverInvoices: ServerInvoice[] = [];
 let serverInvoiceIdentity: any = null;
@@ -1094,12 +1098,7 @@ let serverInvoiceIdentity: any = null;
 // Helper: Memastikan direktori data tersedia
 async function ensureDataDirExists() {
   const fs = await import("fs/promises");
-  const dataDir = path.join(process.cwd(), 'data');
-  try {
-    await fs.mkdir(dataDir, { recursive: true });
-  } catch (e) {
-    // Already exists
-  }
+  await fs.mkdir(runtimeDataDir, { recursive: true });
 }
 
 // Helper: Membaca database invoice dari disk saat startup
@@ -2038,7 +2037,7 @@ async function setupVite() {
     });
   }
 
-  server.listen(PORT, "0.0.0.0", () => {
+  server.listen(PORT, process.env.NODE_ENV === 'production' ? "0.0.0.0" : "127.0.0.1", () => {
     console.log(`Server running on port ${PORT}`);
     if (APP_URL) console.log(`Public URL  : ${APP_URL}`);
     console.log(`Mode        : ${process.env.NODE_ENV === 'production' ? 'production (dist/)' : 'development'}`);
@@ -2107,5 +2106,11 @@ registerMarketingRoutes(app);
 registerLandingRoutes(app);
 registerBrandingRoutes(app);
 registerBlueprintRoutes(app);
+registerFixedAssetRoutes(app, {
+  getActor: (req) => {
+    const session = getPosSession(req);
+    return session ? { role: session.role, name: session.name || session.uname } : null;
+  },
+});
 
 setupVite();

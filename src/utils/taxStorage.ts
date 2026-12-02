@@ -449,7 +449,7 @@ export const getStoredMonthlyBillings = (): MonthlyBillingsByYear => {
             yearAdded = true;
           }
         }
-        if (yearAdded) saveStoredMonthlyBillings(result);
+        if (yearAdded) saveStoredMonthlyBillings(result, true);
         return result;
       }
     }
@@ -458,7 +458,7 @@ export const getStoredMonthlyBillings = (): MonthlyBillingsByYear => {
   }
 
   const initial = generateDefaultMonthlyBillings();
-  saveStoredMonthlyBillings(initial);
+  saveStoredMonthlyBillings(initial, true);
   return initial;
 };
 
@@ -472,8 +472,9 @@ export const saveStoredMonthlyBillings = (data: MonthlyBillingsByYear, fromCloud
       const parsed: TaxAnnualReturn1770[] = JSON.parse(rawReturns);
       if (Array.isArray(parsed) && parsed.length > 0) {
         const synced = parsed.map((r) => syncReturnWithMonthlyBillings(r, data));
-        localStorage.setItem(STORAGE_KEY_ANNUAL_RETURNS, JSON.stringify(synced));
-        if (!fromCloud) saveAllTaxAnnualReturnsCloud(synced).catch(() => {});
+        saveStoredAnnualReturns(synced);
+        if (!fromCloud) saveAllTaxAnnualReturnsCloud(synced).catch((error: unknown) =>
+          console.error('[Tax Cloud] Error saving annual returns:', error));
       }
     }
   } catch (e) {
@@ -652,6 +653,9 @@ export const saveStoredAnnualReturns = (returns: TaxAnnualReturn1770[]): void =>
   } catch (e) {
     console.error('Failed to save annual tax returns', e);
   }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('bejo_annual_tax_returns_updated', { detail: returns }));
+  }
 };
 
 /**
@@ -679,14 +683,16 @@ export const clearAllDummyTaxData = (): { billings: MonthlyBillingsByYear; retur
  * server supaya perangkat lain melihat tahun yang sama. Tahun yang tidak aktif
  * tidak dihapus, hanya tidak ditampilkan.
  */
-export const ensureTaxYearsSeeded = (): void => {
+export const ensureTaxYearsSeeded = (fromCloud = false): void => {
   const billings = getStoredMonthlyBillings();
-  saveStoredMonthlyBillings(billings);
+  saveStoredMonthlyBillings(billings, fromCloud);
   const returns = getStoredAnnualReturns();
   saveStoredAnnualReturns(returns);
-  saveAllTaxAnnualReturnsCloud(returns).catch((err) =>
-    console.error('[Tax Cloud] Error menyimpan draf SPT tahun pajak:', err)
-  );
+  if (!fromCloud) {
+    saveAllTaxAnnualReturnsCloud(returns).catch((err) =>
+      console.error('[Tax Cloud] Error menyimpan draf SPT tahun pajak:', err)
+    );
+  }
 };
 
 /**
@@ -702,7 +708,7 @@ export const saveTaxYearsConfig = (years: readonly unknown[], fromCloud = false)
       console.error('[Tax Cloud] Error menyimpan tahun pajak:', err)
     );
   }
-  ensureTaxYearsSeeded();
+  ensureTaxYearsSeeded(fromCloud);
   return clean;
 };
 

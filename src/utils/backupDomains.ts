@@ -163,7 +163,8 @@ export const BACKUP_DOMAINS: readonly BackupDomainDefinition[] = [
     group: 'Pelanggan',
     shape: 'object',
     storageKeys: ['bejo_open_account_configs'],
-    cloudWrite: 'none',
+    cloudChannel: 'settings/open_account_configs',
+    cloudWrite: 'payload',
   },
   {
     key: 'suppliers',
@@ -240,6 +241,15 @@ export const BACKUP_DOMAINS: readonly BackupDomainDefinition[] = [
     shape: 'array',
     storageKeys: ['bejo_pos_asset_adjustments_v1'],
     cloudChannel: 'asset_adjustments',
+    cloudWrite: 'record',
+  },
+  {
+    key: 'fixedAssets',
+    label: 'Aset Tetap',
+    group: 'Stok & Aset',
+    shape: 'array',
+    storageKeys: ['bejo_pos_fixed_assets_v1'],
+    cloudChannel: 'fixed_assets',
     cloudWrite: 'record',
   },
 
@@ -381,7 +391,8 @@ export const BACKUP_DOMAINS: readonly BackupDomainDefinition[] = [
     group: 'Laporan',
     shape: 'object',
     storageKeys: ['bejo_laporan_keuangan_settings_v1'],
-    cloudWrite: 'none',
+    cloudChannel: 'settings/financial_settings',
+    cloudWrite: 'payload',
   },
   {
     key: 'activityLogs',
@@ -429,7 +440,8 @@ export const BACKUP_DOMAINS: readonly BackupDomainDefinition[] = [
     group: 'AI & Akun Kerja',
     shape: 'object',
     storageKeys: ['bejo_ai_settings'],
-    cloudWrite: 'none',
+    cloudChannel: 'settings/ai_settings',
+    cloudWrite: 'payload',
   },
   {
     key: 'aiChatMessages',

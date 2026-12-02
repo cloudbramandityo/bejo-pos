@@ -233,6 +233,11 @@ check(
     /key: 'rekonsiliasi' as const/.test(laporanMenuSource)
 );
 check(
+  'G20b Laporan Aset hanya masuk daftar menu manajemen',
+  /\.\.\.\(canSeeAllMenus[\s\S]*?key: 'aset' as const[\s\S]*?: \[\]\)/.test(laporanMenuSource) &&
+    /visibleSubTab === 'aset'/.test(laporanMenuSource)
+);
+check(
   'G21 Laporan Penjualan selalu ada dan jadi bawaan',
   /\{ key: 'penjualan', label: 'Laporan Penjualan'/.test(laporanMenuSource) &&
     /useState<LaporanSubTab>\('penjualan'\)/.test(laporanMenuSource) &&

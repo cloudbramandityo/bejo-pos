@@ -73,6 +73,17 @@ const SEL = (name, values, required = false) => ({
   values,
 });
 
+// Berkas tunggal yang hanya bisa dibaca dengan token berkas (protected).
+const FILE = (name, maxSize, mimeTypes, required = false) => ({
+  name,
+  type: 'file',
+  required,
+  maxSelect: 1,
+  maxSize,
+  mimeTypes,
+  thumbs: [],
+  protected: true,
+});
 /** Definisi semua koleksi aplikasi */
 const COLLECTIONS = [
   {
@@ -383,6 +394,45 @@ const COLLECTIONS = [
       T('actorRole'),
       T('notes', false, 1000),
     ],
+  },
+  {
+    // Aset tetap toko (tab Stok -> Penambahan Aset). Hanya pendaftaran: tidak
+    // mengubah Total Aset Toko maupun jurnal. Ditulis HANYA oleh server
+    // (server/fixedAssetsApi.ts, token superuser) setelah peran dan isian dicek;
+    // browser hanya membaca + memantau realtime. Foto disimpan sebagai berkas
+    // utuh (protected) dan diambil lewat /api/fixed-assets/:id/photo.
+    name: 'fixed_assets',
+    type: 'base',
+    fields: [
+      T('code', true, 200),
+      T('name', true, 200),
+      SEL('category', ['Mesin Cetak Besar', 'Mesin Finishing', 'Komputer & IT', 'Peralatan Produksi', 'Furnitur Toko'], true),
+      T('brand', true, 200),
+      N('quantity', true),
+      N('unitPrice'),
+      T('purchaseDate', true, 10),
+      SEL('condition', ['Baru', 'Bekas / Second', 'Perlu Perbaikan'], true),
+      T('location', true, 200),
+      T('notes', false, 2000),
+      FILE('photo', 2097152, ['image/jpeg', 'image/png', 'image/webp']),
+
+      T('photoType', false, 20),
+      N('photoSize'),
+      T('photoSha256', false, 64),
+      N('createdAt'),
+      T('createdBy', false, 200),
+      T('createdByRole', false, 40),
+    ],
+    indexes: [
+      'CREATE UNIQUE INDEX idx_fixed_assets_legacyId ON fixed_assets (legacyId)',
+    ],
+    rules: {
+      listRule: '@request.auth.id != ""',
+      viewRule: '@request.auth.id != ""',
+      createRule: null,
+      updateRule: null,
+      deleteRule: null,
+    },
   },
   {
     // Hasil Rekonsiliasi di tab Laporan: analisis varians (rencana vs capaian)
@@ -730,6 +780,7 @@ async function main() {
       fields: [...(def.fields || []), T('legacyId', false, 128), J('data', false, 5000000)],
       // Tidak ada create/list publik: mencegah spam & pembacaan data tanpa login.
       ...rulesFor(def),
+      indexes: def.indexes || [],
       options: {},
     };
 

@@ -191,12 +191,16 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
 
   // Update AI Settings handler
   const handleUpdateAiSettings = (newSettings: Partial<BejoAiSettings>) => {
-    setAiSettings((prev) => {
-      const updated = { ...prev, ...newSettings };
-      saveStoredAiSettings(updated);
-      return updated;
-    });
+    const updated = { ...aiSettings, ...newSettings };
+    setAiSettings(updated);
+    saveStoredAiSettings(updated);
   };
+
+  useEffect(() => {
+    const update = () => setAiSettings(getStoredAiSettings());
+    window.addEventListener('bejo_ai_settings_updated', update);
+    return () => window.removeEventListener('bejo_ai_settings_updated', update);
+  }, []);
 
   // Text-To-Speech (TTS) Voice Reader for SI BEJO AI
   const speakText = (text: string, speed: number = 1.0) => {

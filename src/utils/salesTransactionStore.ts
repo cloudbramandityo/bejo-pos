@@ -6,6 +6,7 @@
  */
 import type { Transaction } from '../types';
 import { parseReceiptId } from './formatters';
+import type { WriteOutcome } from './writeOutcome';
 
 export type PlacedTransaction = {
   /** Transaksi yang benar-benar masuk daftar; null bila nomornya tidak bisa diselamatkan. */
@@ -20,12 +21,7 @@ export type PlacedTransaction = {
  * Hasil satu tulis data penjualan, dipakai layar untuk menulis status yang
  * sebenarnya: tercatat di perangkat, terkirim ke server, atau menunggu dikirim.
  */
-export type SalesWriteOutcome = {
-  deviceSaved: boolean;
-  serverSaved: boolean;
-  queuedForRetry: boolean;
-  error?: string;
-};
+export type SalesWriteOutcome = WriteOutcome;
 
 /** Hasil pencatatan satu penjualan kasir. */
 export type SalesSaveOutcome = SalesWriteOutcome & {

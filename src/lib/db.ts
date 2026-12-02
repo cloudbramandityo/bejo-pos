@@ -125,7 +125,9 @@ export function pbSubscribe(
   callback: (e: any) => void
 ): () => void {
   const pb = getPB();
-  return subscribeRealtime(pb.collection(collection) as any, '*', callback);
+  const subscription = subscribeRealtime(pb.collection(collection), '*', callback);
+  void subscription.ready.catch((error: unknown) => console.error('[Realtime] Koleksi gagal tersambung:', error));
+  return subscription.stop;
 }
 
 /** Subscribe realtime satu record (koleksi settings, dlsb) */
@@ -135,7 +137,9 @@ export function pbSubscribeRecord(
   callback: (e: any) => void
 ): () => void {
   const pb = getPB();
-  return subscribeRealtime(pb.collection(collection) as any, id, callback);
+  const subscription = subscribeRealtime(pb.collection(collection), id, callback);
+  void subscription.ready.catch((error: unknown) => console.error('[Realtime] Record gagal tersambung:', error));
+  return subscription.stop;
 }
 
 /** Helper koleksi umum */

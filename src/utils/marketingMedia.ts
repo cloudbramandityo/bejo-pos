@@ -1,5 +1,7 @@
 export const MARKETING_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MARKETING_MAX_VIDEO_BYTES = 64 * 1024 * 1024;
+export const MARKETING_SERVER_MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+export const MARKETING_SERVER_MAX_VIDEO_BYTES = 70 * 1024 * 1024;
 
 export interface MarketingMediaPayload {
   dataBase64: string;

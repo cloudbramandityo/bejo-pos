@@ -1,3 +1,5 @@
+import { saveFinancialSettingsCloud } from '../backend/pocketbaseBackend';
+
 /**
  * Penyimpanan pengaturan & input manual Laporan Keuangan.
  * Nilai-nilai awal (modal, utang, aset, prive, dsb.) diisi manual oleh user
@@ -68,11 +70,15 @@ export function getStoredFinancialSettings(): FinancialSettings {
   }
 }
 
-export function saveStoredFinancialSettings(settings: FinancialSettings): void {
+export function saveStoredFinancialSettings(settings: FinancialSettings, fromCloud = false): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-  } catch {
-    /* localStorage penuh atau tidak tersedia — abaikan */
+  } catch (error) {
+    console.error('[Laporan] Pengaturan belum tersimpan di perangkat:', error);
+    window.dispatchEvent(new CustomEvent('app:quota-exceeded', { detail: { isQuotaExceeded: true } }));
   }
+  if (!fromCloud) void saveFinancialSettingsCloud(settings).catch((error: unknown) =>
+    console.error('[Laporan] Pengaturan belum terkirim:', error));
+  window.dispatchEvent(new Event('bejo_financial_settings_updated'));
 }

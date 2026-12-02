@@ -327,6 +327,16 @@ Semua perangkat yang membuka aplikasi lewat internet harus berakhir di PocketBas
 - URL PocketBase yang dipakai browser adalah **domain publik** (`https://<domain>/api/pb`, lewat Caddy `handle_path` dengan `flush_interval -1` supaya SSE tidak ter-buffer). `deploy-vps.ps1` menolak `.env` bernilai localhost (baris ~1035) dan memverifikasi bundel hasil build (~1328) — jangan dilemahkan; bundel localhost = semua pengunjung jatuh ke Mode Lokal.
 - Status koneksi yang tampil di layar hanya dari `getSyncStatus()`/`onSyncStatusChange()`. Label pemilik untuk badge DEVELOPER di `Navbar.tsx`: **"Hybrid Server"** (tersambung) dan **"Mode Lokal"** (tidak tersambung); tombol preset Rekonsiliasi bernama **"Rekonsiliasi Agen"**.
 
+## Aset tetap (wajib)
+
+Menu Penambahan Aset di tab Stok hanya **mencatat** aset tetap. Keputusan pemilik: tidak mengubah Total Aset Toko dan tidak membuat jurnal — jangan menambah `recordAssetAdjustments` atau baris jurnal dari jalur ini tanpa keputusan baru.
+
+- Kontrak bersama di `src/utils/fixedAssets.ts` (murni): `FixedAssetInput`, `FixedAsset`, `FIXED_ASSET_CATEGORIES`, `FIXED_ASSET_CONDITIONS`, `FIXED_ASSET_PHOTO_MAX_BYTES` (2 MiB), `FIXED_ASSET_PHOTO_TYPES` (JPEG/PNG/WebP), dan `validateFixedAssetInput` yang dipakai layar **dan** server. Jangan menulis batas atau daftar itu ulang di komponen.
+- Tulis hanya lewat `saveFixedAsset()` (`src/utils/fixedAssetClient.ts`) → `POST /api/fixed-assets` (`server/fixedAssetsApi.ts`, masuk `PRIVATE_API_PREFIXES`). Wewenang `canManageFixedAssets` (DEVELOPER/OWNER/ADMIN) ditegakkan server; aturan create/update/delete koleksi `fixed_assets` `null`, jadi browser tidak bisa menulis langsung. Galat `{success:false, code, error, details}`; gagal simpan = 503 dengan alasan asli.
+- Foto disimpan **byte asli** (jenis dibaca dari isi berkas, bukan dari label) sebagai berkas protected + `photoSha256`; tidak pernah lewat `sanitizeForDb`. Dibaca lewat `GET /api/fixed-assets/:id/photo` yang memverifikasi ulang hash. `photoDataUrl` di daftar berisi URL itu, bukan data URL.
+- Kanal `fixed_assets` dipasang di efek langganan `App.tsx`; `fixedAssetsReady` baru `true` setelah snapshot server, jadi layar tidak boleh menulis "belum ada aset" sebelum itu.
+- Cadangan: domain `fixedAssets` di `BACKUP_DOMAINS`; `prepareBackupPayload()` menyematkan foto asli (unduhan gagal terlihat bila foto tidak terambil/hash tidak cocok) dan pemulihan lewat `POST /api/fixed-assets/restore` (hash diperiksa, foto hilang = 422). Kode boleh berulang; identitas record tetap unik.
+- Uji regresi: `npm run check:fixed-assets` (`scripts/check-fixed-assets.mts`).
 ## Penyebaran logo & identitas toko (wajib)
 
 Gejala yang diperbaiki (laporan 2026-10-31): logo yang disetel developer di Pengaturan toko tidak pernah muncul di perangkat lain — layar login dan dashboard tetap memakai emblem bawaan. Dua penyebab, keduanya soal **isi**, bukan jalur langganan: (1) sanitizer memotong `logoUrl` sebelum tulis ke server karena data URL PNG 400×400 jauh di atas 50.000 karakter (`canvas.toDataURL('image/png', …)` mengabaikan parameter kualitas), (2) koleksi `settings` hanya terbaca setelah login, sedangkan halaman login tampil sebelum ada sesi. Kanal realtime saat itu sudah sehat (`legacyId` + cermin `data` + snapshot awal), jadi **Jangan menambah langganan** untuk masalah ini.

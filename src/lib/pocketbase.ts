@@ -4,6 +4,14 @@ const POCKETBASE_URL =
   (import.meta.env.VITE_POCKETBASE_URL as string) ||
   (import.meta.env.PROD ? 'https://bejodigitalprint.com/api/pb' : 'http://localhost:8090');
 
+if (import.meta.env.DEV) {
+  const target = new URL(POCKETBASE_URL);
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(target.hostname) ||
+      !['http:', 'https:'].includes(target.protocol) || target.username || target.password) {
+    throw new Error('Mode pengembangan hanya boleh memakai server pengujian lokal.');
+  }
+}
+
 /** Klien PocketBase tunggal (singleton) */
 let pbInstance: PocketBase | null = null;
 
@@ -48,42 +56,26 @@ export function handlePBError(error: unknown): never {
  * `collection.subscribe()` pada SDK v0.21+ mengembalikan Promise<UnsubscribeFunc>.
  */
 export function subscribeRealtime(
-  service: { subscribe: (topic: string, cb: (e: any) => void) => any },
+  service: { subscribe: (topic: string, cb: (e: any) => void) => Promise<() => Promise<void>> },
   topic: string,
   callback: (e: any) => void
-): () => void {
-  let unsub: (() => void) | null = null;
+): { ready: Promise<void>; stop: () => void } {
+  let unsub: (() => Promise<void>) | null = null;
   let cancelled = false;
-
-  try {
-    const result = service.subscribe(topic, callback);
-    if (result && typeof result.then === 'function') {
-      result
-        .then((fn: any) => {
-          if (cancelled) {
-            try {
-              fn?.();
-            } catch {}
-          } else {
-            unsub = fn;
-          }
-        })
-        .catch(() => {});
-    } else if (typeof result === 'function') {
-      unsub = result;
-    }
-  } catch {
-    /* abaikan */
-  }
-
-  return () => {
-    cancelled = true;
-    if (unsub) {
-      try {
-        unsub();
-      } catch {}
+  const stopSubscription = (fn: () => Promise<void>) => {
+    void Promise.resolve().then(fn).catch((error: unknown) => console.error('[Realtime] Gagal melepas langganan:', error));
+  };
+  const ready = Promise.resolve().then(() => service.subscribe(topic, callback)).then((fn) => {
+    if (cancelled) stopSubscription(fn);
+    else unsub = fn;
+  });
+  return {
+    ready,
+    stop: () => {
+      cancelled = true;
+      if (unsub) stopSubscription(unsub);
       unsub = null;
-    }
+    },
   };
 }
 

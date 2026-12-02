@@ -1,6 +1,6 @@
 # MASTER PROMPT & BLUEPRINT ARSITEKTUR APLIKASI — BEJO Digital Print
 
-Dokumen ini menjelaskan **seluruh cara pembuatan aplikasi**: tampilan (frontend), lapisan server, basis data, teknologi, jumlah modul, dan mesin perhitungan yang dipakai. Semua angka dan nama berkas di bawah diverifikasi dari isi repo pada versi **4.13.0** (bukan perkiraan).
+Dokumen ini menjelaskan **seluruh cara pembuatan aplikasi**: tampilan (frontend), lapisan server, basis data, teknologi, jumlah modul, dan mesin perhitungan yang dipakai. Blok angka struktural dan perubahan ketahanan di bawah diverifikasi pada versi **4.16.0**; referensi baris pada modul lama merupakan lokasi saat dokumentasi awal dibuat.
 
 Cara memakai:
 - Bagian 1–15 = spesifikasi/acuan membaca dan mengubah kode.
@@ -14,15 +14,15 @@ Dokumen ini **tidak memuat kredensial apa pun**. Nama variabel lingkungan disebu
 
 Angka-angka di bawah dibandingkan otomatis dengan isi repo oleh `npm run check:blueprint`. Kalau ada perubahan struktur dan angka ini tidak ikut berubah, build penjaga gagal — itu penanda dokumen perlu diperbarui.
 
-- Rute API: 54
-- Berkas modul server: 11
+- Rute API: 57
+- Berkas modul server: 14
 - Tab navigasi: 12
-- Koleksi PocketBase dari skema: 31
+- Koleksi PocketBase dari skema: 32
 - Koleksi jurnal dibuat saat boot: 2
-- Kanal langganan realtime: 39
-- Cermin localStorage seluruhnya: 42
-- Berkas penjaga di scripts: 20
-- Perintah npm: 34
+- Kanal langganan realtime: 43
+- Cermin localStorage seluruhnya: 43
+- Berkas penjaga di scripts: 22
+- Perintah npm: 38
 <!-- ANGKA-STRUKTURAL:END -->
 
 
@@ -38,7 +38,7 @@ Aplikasi toko satu pintu untuk BEJO Digital Print: kasir, stok, agen (reseller),
 - Bahasa antarmuka: Indonesia awam, pendek, tanpa istilah programmer.
 - Versi: `major.minor.patch`, disimpan sinkron di `package.json` dan `src/config/brand.ts` (`APP_VERSION`), diperiksa `scripts/check-version.mjs`.
 
-Ukuran kode (terukur): 185 berkas `.ts`/`.tsx` di `src/` (±106.454 baris) dan 11 berkas server (±5.708 baris).
+Ukuran kode diukur ulang pada perubahan ini: 193 berkas `.ts`/`.tsx` di `src/` dan 14 modul `.ts` di `server/`. Jumlah modul/rute yang dijaga selalu berasal dari blok angka terukur di atas.
 
 ---
 
@@ -59,10 +59,13 @@ Ukuran kode (terukur): 185 berkas `.ts`/`.tsx` di `src/` (±106.454 baris) dan 1
 | Reverse proxy + HTTPS | Caddy | — |
 | Layanan Windows di VPS | NSSM (BejoStikerPOS, Caddy, PocketBase) | — |
 
-Perintah penting (`package.json`, 27 skrip npm):
-- `npm run dev` → `tsx server.ts` (server + API di port 3000, Vite dilayani terpisah).
+Perintah penting (`package.json`, 38 skrip npm):
+- `npm run dev` → `tsx server.ts --development` (server + API dan Vite middleware di port 3000).
 - `npm run build` → `vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs`.
-- `npm start` → `node dist/server.cjs`.
+- `npm start` → `node dist/server.cjs --production`.
+- `npm run check:robustness` menguji isolasi konfigurasi, antrean dan hasil tulis, serta batas permintaan HTTP.
+- `npm run test:browser` menjalankan Chromium lewat Playwright, server lokal di port 3100, dan layanan palsu.
+- `npm run test:database` menyiapkan PocketBase pengujian terpisah dan menjalankan dua sesi staf dengan database nyata.
 - `prebuild` menjalankan 5 penjaga (lihat bagian 13).
 
 ---
@@ -71,7 +74,7 @@ Perintah penting (`package.json`, 27 skrip npm):
 
 ```
 server.ts                 2.112 baris — Express, rute invoice/AI/diagnostik, SPA wildcard
-server/                   11 modul server (rute + kebijakan sisi server)
+server/                   14 modul server (rute + kebijakan sisi server)
 src/
   App.tsx                 2.886 baris — state utama, tab, sinkronisasi, tulis cloud
   main.tsx, index.html    entry
@@ -79,11 +82,11 @@ src/
   backend/pocketbaseBackend.ts   2.450 baris — SATU jalur tulis/baca/langganan cloud
   lib/                    8 berkas (pb client, branding, jurnal api, auth, blueprint)
   hooks/                  useAuth, useCollection, useRecord, useTaxYears, useEntityRegistry, useAccountChart, useLedgerEntries
-  utils/                  61 berkas — mesin hitung, penyimpanan, kebijakan
+  utils/                  68 berkas — mesin hitung, penyimpanan, kebijakan
   types/                  tax.ts, reconciliation.ts
   config/brand.ts         nama + APP_VERSION + identitas brand
   data/, assets/          seed awal dan aset statis
-scripts/                  28 berkas: 19 penjaga + create-pocketbase-collections.mjs + util
+scripts/                  31 berkas: 22 penjaga + create-pocketbase-collections.mjs + util
 deploy/                   skrip provisioning & deploy VPS (PowerShell)
 AGENTS.md                 aturan wajib proyek
 USER-ROLE.md              daftar wewenang role → tab & aksi (tabelnya dibandingkan penjaga dengan kode)
@@ -113,7 +116,7 @@ Subfolder komponen: `journal`, `landing`, `marketing`, `modals`, `reconciliation
 | 11 | `customers` | Pengaturan Toko | DEVELOPER/OWNER/ADMIN | `CustomerScreen.tsx` |
 | 12 | `landing_editor` | Website | **DEVELOPER saja** (`App.tsx:2663`) | `LandingPageEditorScreen.tsx` |
 
-Halaman di luar tab: `LoginScreen.tsx`. Sub-tab penting: `agentScreenSubTab` (`App.tsx:465`), `spkInitialTab` 6 nilai (`App.tsx:466`), Laporan punya Laporan Penjualan / Laporan Keuangan / Rekonsiliasi / Jurnal — dua menu tengah hanya dipasang bila `canViewAllReportMenus(role)`, dan konten dibaca dari `visibleSubTab` supaya sub-tab yang tidak diizinkan tidak pernah ter-render (`reports/LaporanScreen.tsx:77` dan `:112`).
+Halaman di luar tab: `LoginScreen.tsx`. Laporan punya Laporan Penjualan / Laporan Keuangan / Rekonsiliasi / Laporan Aset / Jurnal. Laporan Keuangan, Rekonsiliasi, dan Laporan Aset hanya dipasang bila `canViewAllReportMenus(role)`, dan konten dibaca dari `visibleSubTab` supaya sub-tab yang tidak diizinkan tidak pernah ter-render (`reports/LaporanScreen.tsx`).
 
 **Laporan Keuangan** (`reports/LaporanKeuanganScreen.tsx`) punya **14 menu** (`:332-345`): Laba Rugi, Perubahan Modal, Neraca, Arus Kas, Neraca Saldo, Buku Besar, Jurnal Umum, Gabungan Internal, Laporan Resmi PT, Pengaturan Entitas, Bagan Akun, Penutupan & Transisi, Input Data, Panduan. Lima layarnya dimuat `React.lazy` (`:54-58`): `EntitySettingsView`, `AccountChartView`, `TransitionWizardView`, `LedgerBooksView` (neraca saldo + buku besar + jurnal, dengan `LedgerBookSection`), `LedgerReportsView` (empat laporan + gabungan internal + laporan resmi PT). Semua angkanya dibaca dari jurnal entitas terpilih — tidak ada layar yang menjumlah tabel penjualan sendiri.
 
@@ -125,7 +128,7 @@ Halaman di luar tab: `LoginScreen.tsx`. Sub-tab penting: `agentScreenSubTab` (`A
 - `canViewCatalog(role)` :31 → DEVELOPER + OWNER + ADMIN + SPK → membuka **tab Katalog**.
 - `canEditCatalog(role)` :42 → DEVELOPER + ADMIN + OWNER → tambah/ubah produk & kelola kategori (SPK sengaja tidak: harga kulak ikut menggeser nilai aset toko).
 - `canViewSalesReport(role)` :52 → DEVELOPER + OWNER + ADMIN + SPK → membuka **tab Laporan**.
-- `canViewAllReportMenus(role)` :62 → DEVELOPER + ADMIN + OWNER → menu Laporan Keuangan & Rekonsiliasi di dalam tab Laporan.
+- `canViewAllReportMenus(role)` :62 → DEVELOPER + ADMIN + OWNER → menu Laporan Keuangan, Rekonsiliasi, dan Laporan Aset di dalam tab Laporan.
 - `canDownloadBlueprint(role)` :75 → DEVELOPER saja (tegakan server di `server/blueprintApi.ts`).
 - OWNER sengaja **tidak** boleh hapus order/purge arsip SPK. Jurnal punya aturannya sendiri (`journalAccessPolicy.ts`: baca = DEVELOPER/OWNER/ADMIN, tulis = DEVELOPER saja).
 - Jejak audit selalu lewat `describeAuditActor(user)` (`src/utils/auditActor.ts:10`); nama orang tidak boleh ditulis tetap di komponen.
@@ -136,17 +139,23 @@ Halaman di luar tab: `LoginScreen.tsx`. Sub-tab penting: `agentScreenSubTab` (`A
 ## 5. Arsitektur frontend
 
 - `App.tsx` memegang state global (produk, stok, transaksi, shift, SPK, invoice, pajak, agen, pengaturan toko, sesi), efek langganan realtime, dan semua handler tulis cloud.
-- **Semua** akses cloud lewat `src/backend/pocketbaseBackend.ts`: baca, tulis, hapus, 39 kanal langganan (`export function subscribe*`), watchdog, outbox. Aturan: jangan menulis `pb.collection(x).subscribe(...)` di komponen.
+- **Semua** akses cloud lewat `src/backend/pocketbaseBackend.ts`: baca, tulis, hapus, 43 kanal langganan (`export function subscribe*`), watchdog, outbox. Aturan: jangan menulis `pb.collection(x).subscribe(...)` di komponen.
 - Pembukuan dua entitas ikut jalur yang sama tanpa menambah kanal baru yang tersebar: `subscribeEntityRegistry` (`:2224`) / `saveEntityRegistryCloud` (`:2234`) untuk record `settings/entity_registry`, `subscribeAccountChart` (`:2244`) / `saveAccountChartCloud` (`:2254`) untuk `settings/account_chart`, dan `subscribeLedgerEntries` (`:1745`) untuk koleksi `ledger_entries` — tulisannya lewat `saveLedgerEntryCloud` (`:1753`) dan `saveAllLedgerEntriesCloud` (`:1759`) (`src/backend/pocketbaseBackend.ts`). Ketiganya dipasang di efek langganan `App.tsx` (`:1193`, `:1198`, `:1203`) dan dibersihkan bersama saat unmount (`:1242-1244`); nilai dari server masuk lewat `applyEntityRegistryFromCloud`/`applyAccountChartFromCloud`/`applyLedgerEntriesFromCloud` (`fromCloud = true`) sehingga tidak ditulis balik.
 - Kanal dibuat lewat `createSafeSubscription` → `subscribeCollection`/`subscribeRecord` dengan topik `'*'`, dipasang di efek langganan `App.tsx` (deps `[]`) sehingga hidup sepanjang sesi.
-- Cermin offline: 42 kunci localStorage `bejo_pos_*` di seluruh `src/` (27 di antaranya terdaftar di `src/utils/storage.ts`) + IndexedDB (`src/utils/localDatabase.ts`) untuk Mode Lokal.
+- Cermin offline: 43 kunci localStorage `bejo_pos_*` di seluruh `src/` (27 di antaranya terdaftar di `src/utils/storage.ts`) + IndexedDB (`src/utils/localDatabase.ts`) untuk Mode Lokal.
 - Data URL avatar dibatasi `MAX_AVATAR_DATA_URL_LENGTH = 120000` (`src/utils/credentialPolicy.ts:16`).
+- Dua belas layar tab dimuat melalui `React.lazy` (`src/App.tsx:255`). `ScreenLoadingBoundary` (`src/components/ScreenLoadingBoundary.tsx:3`) menampilkan status tunggu dan pemulihan bila layar gagal dimuat; gerbang role tidak berubah. Modul PDF struk (`src/components/modals/ReceiptModal.tsx:60`) dan Excel shift (`src/components/modals/ShiftModal.tsx:107`) dimuat saat fitur dipakai, bukan saat login.
+- `src/utils/writeOutcome.ts:20` menyediakan hasil tulis dan `CloudWriteFailure`: hanya keberhasilan nyata yang dianggap terkirim; penyebab asli tetap tersedia untuk menilai koneksi. `WriteWarningBanner` (`src/components/WriteWarningBanner.tsx:7`) menampilkan antrean atau penolakan kepada semua staf, termasuk sesudah muat ulang.
+- `src/lib/pocketbase.ts:58` meneruskan hasil pemasangan kanal melalui `ready`; status tersambung menuntut semua kanal aktif sudah dikonfirmasi (`src/backend/pocketbaseBackend.ts:631`), bukan sekadar SSE terbuka. `src/utils/realtimeRefresh.ts:1` menserialkan pembacaan dan menggabungkan perubahan tanpa menundanya selamanya. `projectPendingCollection`/`projectPendingRecord` (`src/utils/pendingWrites.ts:56`) mempertahankan tambah/ubah/hapus yang belum terkirim saat catatan server masih lama.
+- Tiga pengaturan usaha memakai koleksi `settings` yang sudah ada (`src/backend/pocketbaseBackend.ts:1564`): `financial_settings`, `ai_settings`, dan record `open_account_` per pelanggan. `App.tsx:1097` memasang kanalnya, juga kanal pajak, rekonsiliasi, hasil cetak, percakapan/penyebutan pengguna, dan folder bersama. Seluruh 37 domain cadangan yang punya jalur server hidup sepanjang sesi dan dibersihkan saat berhenti; penjaga robustness membaca AST untuk membuktikannya. Kiriman server memakai `fromCloud` agar tidak menulis balik.
+- Perubahan cache laporan pajak diberitahukan lewat `bejo_annual_tax_returns_updated` (`src/utils/taxStorage.ts:650`); layar membaca isi event, bukan memanggil pembaca yang menyimpan ulang. `performFullDualSync` (`src/utils/localDatabase.ts:432`) menilai antrean dan koneksi sebenarnya; penulisan IndexedDB tidak lagi mengarang waktu keberhasilan server.
+- Penyiapan awal menunggu sesi dashboard (`src/backend/pocketbaseBackend.ts:2524`) dan dicoba saat autentikasi berhasil. Penyesuaian pelanggan agen (`src/App.tsx:683`) hanya dipanggil dari aksi simpan/hapus agen, tidak dari efek saat aplikasi dibuka. Nomor telepon sama dan tidak adanya agen di daftar bukan dasar menghapus pelanggan historis; data pelanggan/agen dari server tidak disaring berdasarkan nama contoh. Pembaca billing (`src/utils/taxStorage.ts:452`) hanya menulis cache; `ensureTaxYearsSeeded` meneruskan `fromCloud` sehingga tahun dari server tidak mengirim billing dan draf balik. Penambahan tahun oleh operator tetap mengirim keduanya.
 
 ---
 
 ## 6. Server (backend)
 
-**54 rute API** = 21 di `server.ts` + 33 di 9 modul, ditambah 1 wildcard SPA (`app.get('*')`) yang menyajikan `dist/index.html`.
+**57 rute API** = 21 di `server.ts` + 36 di 10 modul, ditambah 1 wildcard SPA (`app.get('*')`) yang menyajikan `dist/index.html`.
 
 | Modul | Rute | Isi |
 |---|---|---|
@@ -160,7 +169,10 @@ Halaman di luar tab: `LoginScreen.tsx`. Sub-tab penting: `agentScreenSubTab` (`A
 | `server/pbSession.ts` | 1 | `/api/pocketbase/session` (broker token PocketBase) |
 | `server/brandingApi.ts` | 1 | `/api/branding` (publik, satu-satunya jalur baca identitas sebelum login) |
 | `server/blueprintApi.ts` | 1 | `/api/blueprint` — dokumen blueprint, **hanya DEVELOPER** (401 tanpa sesi, 403 peran lain, `no-store`) |
+| `server/fixedAssetsApi.ts` | 3 | `POST /api/fixed-assets` (catat aset tetap), `POST /api/fixed-assets/restore` (pulihkan dari berkas cadangan), `GET /api/fixed-assets/:id/photo` (foto asli, diverifikasi SHA-256) — DEVELOPER/OWNER/ADMIN untuk tulis, sesi dashboard untuk baca |
 | `server/staffStore.ts`, `server/passwordHash.ts` | 0 | layanan internal (direktori staf, scrypt, `ensureSyncAccount`) |
+| `server/runtimeEnvironment.ts:24` | 0 | pemilihan environment development/production; penolakan URL pengembangan non-lokal |
+| `server/requestBodyLimits.ts:3` | 0 | batas JSON per rute dan respons 400/413 terstruktur |
 
 Kebijakan akses rute:
 - `PRIVATE_API_PREFIXES` (`server.ts:173`) menjaga rute privat dengan cookie sesi; `/api/branding` **sengaja tidak masuk** daftar itu supaya layar login bisa menampilkan nama + logo toko. Gagal baca branding = `200 {success:false}` (bukan 503) agar login tidak pernah ikut gagal. `/api/blueprint` justru **masuk** daftar itu dan ditambah penolakan peran di modulnya karena isinya dokumen proyek.
@@ -173,8 +185,8 @@ Kebijakan akses rute:
 
 ## 7. Basis data (PocketBase)
 
-- **31 koleksi** dibuat `scripts/create-pocketbase-collections.mjs` (baris 79–620): `users`, `app_users`, `products`, `product_categories`, `customer_categories`, `customers`, `transactions`, `stock_transactions`, `shifts`, `cashiers`, `agents`, `suppliers`, `store_profiles`, `custom_roles`, `agent_notifications`, `activity_logs`, `asset_adjustments`, `reconciliation_runs`, `ledger_entries`, `spk_orders`, `machines`, `ai_chat_messages`, `user_mentions`, `private_chat_messages`, `printing_rejects`, `invoices`, `invoice_settings`, `settings`, `taxpayer_profile`, `tax_annual_returns`, `tax_monthly_billings`.
-- **2 koleksi Jurnal** (`jurnal_config`, `jurnal_sheets`) dibuat saat boot oleh `server/journalApi.ts:366-417` dengan aturan lima API `null` (hanya superuser) — total **33 koleksi**.
+- **32 koleksi** dibuat `scripts/create-pocketbase-collections.mjs` (baris 79–620): `users`, `app_users`, `products`, `product_categories`, `customer_categories`, `customers`, `transactions`, `stock_transactions`, `shifts`, `cashiers`, `agents`, `suppliers`, `store_profiles`, `custom_roles`, `agent_notifications`, `activity_logs`, `asset_adjustments`, `fixed_assets`, `reconciliation_runs`, `ledger_entries`, `spk_orders`, `machines`, `ai_chat_messages`, `user_mentions`, `private_chat_messages`, `printing_rejects`, `invoices`, `invoice_settings`, `settings`, `taxpayer_profile`, `tax_annual_returns`, `tax_monthly_billings`.
+- **2 koleksi Jurnal** (`jurnal_config`, `jurnal_sheets`) dibuat saat boot oleh `server/journalApi.ts:366-417` dengan aturan lima API `null` (hanya superuser) — total **34 koleksi**.
 - Pola wajib di semua koleksi: `legacyId` (penanda id aplikasi lama, supaya restore backup tidak menduplikasi orang yang sama) + kolom JSON `data` (mirror 5 MB untuk field yang tidak masuk skema, mis. `avatarUrl`, `mustChangePassword`).
 - `users` dan `app_users` **terkunci superuser** (create/update/delete rule `null`) karena akun staf hanya boleh ditulis lewat server. Aturan baca/langganan koleksi bisnis berbunyi `@request.auth.id != ""`, jadi kanal realtime wajib dibuat setelah token sesi ada.
 - Akun sinkronisasi (`PB_SYNC_EMAIL`) tidak boleh punya baris `app_users`; `ensureSyncAccount` menyamakan record dengan `.env` saat boot.
@@ -255,7 +267,7 @@ Kebijakan akses rute:
 - Modul registry **murni**: tidak mengimpor `pocketbaseBackend` supaya penjaga dapat menjalankannya di Node. Akses nyata per domain ada di `DOMAIN_ACCESS` (`backupUtils.ts:138`) sebagai `read`/`restore`/`cloud`, dan `generateBackupPayload` :378, `payloadDomainCounts` :408, `restoreBackupToStorage` :490, `restoreBackupToCloud` :549 semuanya berputar mengikuti registry — tidak ada field atau ringkasan yang ditulis tangan per domain.
 - **Akun login staf tidak ikut berkas** (`CREDENTIAL_EXCLUSION_NOTE` :500; `LOGIN_CREDENTIAL_FIELDS` :489 = `password`, `appPassword`, `mustChangePassword`, `authId`; `REMOVED_BACKUP_KEYS` :497). `validateBackupPayload` :459 menghapus `data.users`/`data.authUser` dari berkas lama, dan tidak ada task 'Pengguna' di pemulihan cloud — kode ini yang dulu menghasilkan `USERNAME_TAKEN`/`ACCOUNT_RESERVED` saat restore lintas perangkat.
 - Bentuk berkas `version: '3.0.0'` :395 dengan `data` berisi kunci domain dan `summary: { totalRecords, counts }`; berkas lama tetap terukur (`payloadDomainCounts` menghitung ulang dari isi).
-- 9 kunci sengaja dikeluarkan dengan alasan tertulis (`EXCLUDED_STORAGE_KEYS` :433): cermin akun login, siapa yang sedang masuk di perangkat ini, mode tema, folder cetak/izin LAN per peramban, konfigurasi basis data lokal, antrean kirim ulang, tanggal bersihin arsip SPK, dan alamat lembar Google Sheet toko. Domain tanpa jalur tulis server (`deviceOnlyDomainLabels` :523, 5 domain) tampil apa adanya di layar cadangan sebagai "hanya tersimpan di perangkat ini".
+- 9 kunci sengaja dikeluarkan dengan alasan tertulis (`EXCLUDED_STORAGE_KEYS` :433): cermin akun login, siapa yang sedang masuk di perangkat ini, mode tema, folder cetak/izin LAN per peramban, konfigurasi basis data lokal, antrean kirim ulang, tanggal bersihin arsip SPK, dan alamat lembar Google Sheet toko. Domain tanpa jalur tulis server (`deviceOnlyDomainLabels`, 2 domain: salinan logo asli dan pengaturan printer) tampil apa adanya di layar cadangan sebagai "hanya tersimpan di perangkat ini". Pengaturan keuangan, AI, dan penyesuaian pelanggan kini memiliki jalur server.
 - Urutan registry dipakai restore: tagihan PPh bulanan sebelum SPT tahunan; `activeShift` satu-satunya domain `allowsNull` (hapus shift aktif = kirim `null`). Berkas pra-3.0 tanpa `assetAdjustments` mendapat satu baris `aggregateAdjustment(... 'RESTORE')` supaya garis nilai aset tidak melompat diam-diam.
 - Uji regresi: `npm run check:backup` — A konsistensi registry, B pengecualian akun, C pemindaian seluruh pemakaian `localStorage` di `src/`, D jalur tulis per domain, E aturan registry-driven, F berkas lama, G perhitungan jumlah isi.
 
@@ -289,12 +301,21 @@ Penjualan kasir (termasuk yang ditarik dari SPK) wajib tercatat utuh: tidak hila
 
 ---
 
+### 8.14 Aset tetap — `src/utils/fixedAssets.ts` + `src/utils/fixedAssetClient.ts` + `server/fixedAssetsApi.ts`
+- Hanya **pencatatan**: aset tetap baru tidak mengubah Total Aset Toko dan tidak membuat jurnal. Kategori dan kondisi dari `FIXED_ASSET_CATEGORIES` / `FIXED_ASSET_CONDITIONS`; validasi tunggal `validateFixedAssetInput` dipakai layar **dan** server.
+- Tulis hanya lewat `POST /api/fixed-assets` (wewenang `canManageFixedAssets` = DEVELOPER/OWNER/ADMIN, ditegakkan server; aturan tulis koleksi `fixed_assets` `null` sehingga browser tidak bisa menulis langsung). Kode aset boleh berulang; identitas record unik. Galat berbentuk `{success:false, code, error, details}`.
+- Foto opsional JPEG/PNG/WebP maksimum 2 MiB (`FIXED_ASSET_PHOTO_MAX_BYTES`), jenis dibaca dari isi berkas, disimpan **byte asli** sebagai berkas protected PocketBase beserta SHA-256; tidak melewati sanitizer 50.000 karakter. Dibaca lewat `GET /api/fixed-assets/:id/photo` (diverifikasi ulang hash).
+- Kanal `fixed_assets` dipasang di efek langganan `App.tsx`; `fixedAssetsReady` baru `true` setelah snapshot server. Cermin `bejo_pos_fixed_assets_v1` tanpa isi foto.
+- **Laporan Aset** (`src/components/reports/FixedAssetReport.tsx`) membaca daftar yang sama, menyaring tanggal pembelian secara inklusif, dan menampilkan grafik jumlah nilai pembelian berjalan dalam rentang. Aturan `fixedAssetPurchaseReport` (`src/utils/fixedAssets.ts`) mengalikan jumlah dengan harga beli; aset di luar rentang dan penyusutan tidak dihitung. Laporan tidak mengubah Total Aset Toko atau jurnal.
+- Cadangan: domain `fixedAssets` menyematkan foto asli saat berkas dibuat (unduhan gagal terlihat bila foto tidak terambil) dan pulih lewat `POST /api/fixed-assets/restore` yang memeriksa hash. Uji: `npm run check:fixed-assets`.
 ## 9. Sinkronisasi realtime & ketahanan jaringan
 
 Semua konstanta ada di `src/backend/pocketbaseBackend.ts`:
 - Watchdog koneksi: `REALTIME_WATCHDOG_MS = 15000` :527 menentukan `realtimeConnected`; SSE mati ≥ `REALTIME_REVIVE_AFTER_MS = 30000` :528 → kanal dibangun ulang.
 - Pemulihan sesi: `REAUTH_MIN_INTERVAL_MS = 30000` :229 — satu percobaan token baru per 30 detik, digabung bila banyak kanal gagal bersamaan; pemicunya `isSessionRejected()` (401/403 atau token kedaluwarsa).
-- Antrean tulis ulang: `bejo_pos_outbox_queue_v1` :382, maksimum `MAX_OUTBOX_ENTRIES = 500` :383; yang diulang adalah gagal karena jaringan/401/403/408/429/5xx, yang dibuang hanya penolakan payload (400/404).
+- Antrean tulis ulang memakai kunci lama `bejo_pos_outbox_queue_v1`, maksimum `MAX_OUTBOX_ENTRIES = 500` target. `src/utils/pendingWrites.ts:13` memvalidasi isi dan `:33` menolak target baru saat penuh, tanpa memangkas entri lama. Kuota penyimpanan gagal tidak boleh dianggap sudah diantre.
+- Penolakan permanen (misalnya 400/404) dipertahankan dengan `rejectedReason`, dilewati saat kirim ulang, dan ditampilkan beserta alasannya. Simpan ulang target yang sudah diperbaiki menggantikan entri itu. Revisi baru mendapat ID berbeda agar pengiriman revisi lama tidak menghapus revisi baru; Chrome/Edge memakai Web Locks untuk perubahan antrean lintas tab.
+- Penjualan baru diantre sebagai CREATE, termasuk bila pencarian nomor struk gagal karena jaringan. Saat dikirim ulang, penjaga tabrakan `upsertNewSale` tetap dijalankan. Gangguan jaringan SDK `ClientResponseError` berstatus 0 dikenali sebagai jaringan, bukan sebagai keberhasilan simpan.
 - Snapshot server **menggantikan** isi perangkat (termasuk saat kosong); yang belum terkirim dilindungi outbox, bukan oleh penyaringan kosong.
 - Kunci localStorage tidak boleh menulis balik ke server bila datanya baru datang dari server (helper pajak meneruskan `fromCloud = true`).
 - Caddy mengalir SSE dengan `flush_interval -1` supaya tidak ter-buffer.
@@ -328,6 +349,18 @@ Semua konstanta ada di `src/backend/pocketbaseBackend.ts`:
 
 ## 12. Build & penyebaran
 
+Development dipisahkan oleh `server/runtimeEnvironment.ts:24`: hanya `.env.development.local` yang dibaca, URL aplikasi/PocketBase harus loopback, dan `server.ts:2038` hanya mendengarkan di loopback. Vite development (`vite.config.ts:9`) memakai direktori environment terpisah agar tidak membundel nilai dari `.env` production. Data invoice (`server.ts:1089`) dan token Shopee (`server/marketingApi.ts:958`) development berada di `.development-data/`. Contoh konfigurasi tanpa rahasia ada di `.env.development.example:1`; database dan kredensial pengujian disiapkan terpisah, bukan disalin dari production.
+
+`server/requestBodyLimits.ts:3` mengganti batas JSON global 100 MB dengan batas per rute: 64 KiB bawaan, 1 MiB untuk invoice/profil/koneksi marketing, dan 5 MiB untuk sheets Jurnal serta gambar/video/asisten. Penerbitan iklan tetap mendukung batas media lama dari `src/utils/marketingMedia.ts:3`: 12 MiB gambar dan 70 MiB video, ditambah ukuran base64 dan 64 KiB metadata (video hanya WhatsApp/TikTok). Respons 413 membawa `PAYLOAD_TOO_LARGE`; JSON rusak menghasilkan 400 `INVALID_JSON`. `scripts/check-robustness.mts:91` mengirim body tepat di batas dan satu byte di atasnya untuk kelima ukuran berbeda.
+
+CI di `.github/workflows/checks.yml:1` menjalankan lint, regresi, blueprint, build, dan Chromium. `tests/browser/robustness.spec.ts:44` memalsukan layanan lokal serta memblokir host luar; pengujian tidak menulis ke database production. Bundle utama hasil build v4.16.0 adalah 1.149.916 byte, dibanding baseline awal 3.942,55 kB; layar laporan tetap dimuat terpisah dan masih perlu optimasi lanjutan.
+
+`tests/run-database.mts:1` mengunduh PocketBase resmi 0.28.1 Windows/Linux x64 ke `.development-pocketbase/`, membuat kredensial lokal baru hanya bila konfigurasi belum ada, dan tidak mengubah password DEVELOPER. Database memakai direktori tersendiri; port yang sudah dipakai membuat tes gagal, bukan membajak proses lain. Skema memakai skrip koleksi yang sudah ada tanpa `--drop`. `tests/browser/database.spec.ts:1` membuat akun staf sementara, login melalui API asli, dan memeriksa dua konteks browser: perubahan produk dalam 5 detik, pengaturan bersama, penyesuaian dua pelanggan, data pajak saat tab belum terbuka, perubahan direktori staf, dan pemulihan antrean setelah offline. Data tes dibersihkan dan pengaturan awal dipulihkan. Trace dimatikan agar kredensial pengujian tidak masuk artefak CI; proses milik runner dihentikan sesudah tes.
+
+Pelindung deploy Windows berada di skrip yang sama (`deploy/deploy-vps.ps1:677`, `New-DeploymentDataBackup`): sebelum pembaruan source dibuat cadangan native PocketBase, salinan `data/`, dan `.env` terenkripsi DPAPI dengan uji baca-ulang. Ukuran unduhan dibandingkan dengan arsip server, header database diperiksa, dan berkas cadangan diberi checksum SHA-256; folder hanya bisa diakses SYSTEM, Administrator, dan pembuatnya. `BackupRoot` wajib di luar aplikasi; S3 aktif atau lokasinya tidak terbaca membuat deploy berhenti, bukan mengirim data ke penyimpanan lain. Pengecualian robocopy mencakup root source dan tujuan (`Get-SourceCopyExclusions`, :662), bukan hanya tujuan; `src/data/` tidak dikecualikan. Source tanpa marker pelindung data pada skrip dan aplikasi, tanpa modul runtime production, atau dengan finalisasi lama ditolak (`Assert-DeploymentSourceSafe`, :551). Alias `deploy/finish-deploy.ps1:1` hanya meneruskan ke deploy utama; penghapusan koleksi, impor otomatis, dan penulisan kredensial bawaan sudah dihapus.
+
+`Assert-PbDataPreserved` (`deploy/deploy-vps.ps1:614`) memeriksa setiap id record aplikasi lama setelah hardening dan setelah restart; cadangan gagal atau kehilangan record tidak dinyatakan sukses. Rollback otomatis hanya untuk build, bukan database. `Assert-ProductionHealth` (:632) mewajibkan mode production, versi hasil build, dan database terjangkau. Bundle server (`server/runtimeEnvironment.ts:25`) membaca konfigurasi production meski service lama tidak menyetel `NODE_ENV`; development eksplisit tetap terpisah. `-SelfTest` menguji penyalinan runtime, source lama termasuk penyalinan skrip tanpa aplikasi, arsip, kehilangan id, dan health yang salah tanpa menyentuh VPS. Tes nyata Windows (`tests/browser/database.spec.ts:176`) membuka arsip yang baru dibuat meski cadangan lain sudah ada, menjalankan `PRAGMA quick_check`, membandingkan hash password, isian JSON, berkas identitas, lampiran, dan login setelah hardening; tes pelanggan historis (:152) memeriksa bahwa pemuatan ulang tidak menghapus data. Input toko harus dihentikan selama deploy; pekerjaan perangkat yang belum terkirim dan berkas folder bersama di luar VPS tidak ikut cadangan server.
+
 1. `npm run build` (menjalankan 5 penjaga `prebuild`; gagal = tidak ada artefak).
 2. Deploy ke VPS hanya lewat `deploy/deploy-vps.ps1` (bukan `git pull` di `C:\bejo-pos`, bukan skrip baru). Skrip menyalin source dengan robocopy tanpa purge, memverifikasi `.env` tidak localhost, memeriksa bundel browser, probe broker sesi (401 = benar, 503 = kredensial sinkron ditolak), menolak deploy bila modul Marketing belum LIVE, lalu memverifikasi DNS/HTTPS. Opsi `-ReconcileSales` menjalankan pratinjau rekonsiliasi nomor struk penjualan setelah deploy, `-ApplySalesReconciliation` menerapkannya dengan cadangan JSON lebih dulu (exit 4 bila gagal).
 3. Layanan Windows: BejoStikerPOS (Node), Caddy, PocketBase — NSSM `AppExit` bawaan Restart **ditambah** `sc.exe failure <svc> reset= 0 actions= restart/5000`. Catatan: `nssm set <svc> AppExit Default Restart` bukan perintah pengaturan (NSSM membacanya sebagai "kembalikan ke bawaan"); verifikasi dengan `nssm get <svc> AppExit`.
@@ -337,7 +370,7 @@ Semua konstanta ada di `src/backend/pocketbaseBackend.ts`:
 
 ## 13. Penjaga otomatis (build guard)
 
-18 berkas `scripts/check-*`; 5 berjalan otomatis di `prebuild`:
+22 berkas `scripts/check-*`; 5 berjalan otomatis di `prebuild`:
 
 | Perintah | Berkas | Menjaga |
 |---|---|---|
@@ -347,7 +380,7 @@ Semua konstanta ada di `src/backend/pocketbaseBackend.ts`:
 | `check:copy` / `check:copy:strict` | `check-ui-language.mjs` | istilah programmer, kalimat > 130 karakter, klaim status teks tetap |
 | `check:ps1` | `check-powershell-syntax.mjs` | tiap `.ps1` di `deploy/` + `scripts/` bisa dimuat parser |
 
-Penjaga regresi non-prebuild: `check:users` (`check-staff-credential.mts` kasus G/H/I/J + `check-credential-policy.mts`), `check:trend` (kasus 9–17 dekomposisi aset), `check:agent-period`, `check:reconciliation`, `check:tax-years` (daftar tahun pajak: bawaan 2022–2028, aturan tambah/kurang, cermin + event, kanal `settings/tax_years`, `fromCloud`, dan layar tahun wajib membaca daftar bukan angka tetap), `check:backup` (cakupan berkas cadangan: registry 39 domain, semua cermin localStorage di `src/` tergolong, akun login keluar, jalur tulis server per domain nyata, dan isi layar berasal dari registry), `check:journal`, `check:invoice` (22 kasus status termin invoice: fixture pelunasan penuh `INV/BJP/2026/11/0002` seluruh termin Lunas, dokumen penuh tanpa flag per baris, teks "Pelunasan" tidak mengubah hasil, pelunasan belum dibayar tidak menulis "Belum", uang sebagian menutup dari depan, invoice per tahap, baris lunas mengalahkan posisi, `/PELUNASAN` mengenai tahap terakhir skema DP tiga tahap, tabel `resolveStageSuffix`, penggabungan riwayat + tanpa duplikat + invoice satu tahap hanya miliknya, sisa efektif tidak berubah, dan pemindaian sumber bahwa layar/PDF tidak menulis ulang aturannya), `check:invoice-identity` (27 kasus identitas toko penerbit invoice: kesamaan isi mengabaikan `updatedAt` dan urutan kunci, nilai lebih lama tidak pernah menimpa, isian yang belum disimpan tidak ditimpa nilai luar, tiga jalan masuk luar lewat satu penilai, satu jalur tulis ke tiga penyimpanan, tanpa penimpa buta di layar, hapus rekening sampai nol, dan tidak ada situs web karangan), `check:sales` (45 kasus penyimpanan data penjualan: penggantian id struk pulang-pergi "/" → "_" → "/", penomoran sadar kedua bentuk, daftar tidak menimpa struk lama termasuk tabrakan lintas bentuk, kalimat status mengikuti hasil tulis, pemasangan sumber - POS menunggu penjualan sebelum menutup SPK, cermin tahan kuota, statusLogs toleran, dan rekonsiliasi 317 nomor struk ganda: identik vs konflik, nomor baru tidak menabrak siapa pun, penanda id disamakan, tautan SPK hanya bila waktunya jelas), `check:entity` (14 seksi, 86 kasus: kepemilikan tanggal, bagan akun per entitas, gerbang akun & jurnal, neraca awal dari angka simulasi pemilik, penolakan plan, saldo awal dan rekap bulanan tidak dihitung dua kali, laporan dibaca dari jurnal, kemurnian modul di Node, pemasangan layar, pajak per entitas tanpa tarif karangan, berkas unduhan sama dengan layar), `check:access` (seksi A–G mengunci delapan aturan wewenang + gerbang tiap layar + label yang menyesatkan; seksi H membandingkan setiap sel tabel `USER-ROLE.md` dengan hasil fungsi aslinya, `allowed()` Navbar yang dievaluasi dari sumbernya, dan gerbang pasang layar `App.tsx`), `check:branding`, `check:blueprint` (dokumen blueprint: keberadaan, gerbang DEVELOPER di UI & server, tidak ada rahasia di isi, dan sembilan angka struktural harus sama dengan hasil ukur repo — penjaga ini yang menegur kalau dokumennya tertinggal).
+Penjaga regresi non-prebuild: `check:users` (`check-staff-credential.mts` kasus G/H/I/J + `check-credential-policy.mts`), `check:trend` (kasus 9–17 dekomposisi aset), `check:agent-period`, `check:reconciliation`, `check:tax-years` (daftar tahun pajak: bawaan 2022–2028, aturan tambah/kurang, cermin + event, kanal `settings/tax_years`, `fromCloud`, dan layar tahun wajib membaca daftar bukan angka tetap), `check:backup` (cakupan berkas cadangan: registry 39 domain, semua cermin localStorage di `src/` tergolong, akun login keluar, jalur tulis server per domain nyata, dan isi layar berasal dari registry), `check:journal`, `check:invoice` (22 kasus status termin invoice: fixture pelunasan penuh `INV/BJP/2026/11/0002` seluruh termin Lunas, dokumen penuh tanpa flag per baris, teks "Pelunasan" tidak mengubah hasil, pelunasan belum dibayar tidak menulis "Belum", uang sebagian menutup dari depan, invoice per tahap, baris lunas mengalahkan posisi, `/PELUNASAN` mengenai tahap terakhir skema DP tiga tahap, tabel `resolveStageSuffix`, penggabungan riwayat + tanpa duplikat + invoice satu tahap hanya miliknya, sisa efektif tidak berubah, dan pemindaian sumber bahwa layar/PDF tidak menulis ulang aturannya), `check:invoice-identity` (27 kasus identitas toko penerbit invoice: kesamaan isi mengabaikan `updatedAt` dan urutan kunci, nilai lebih lama tidak pernah menimpa, isian yang belum disimpan tidak ditimpa nilai luar, tiga jalan masuk luar lewat satu penilai, satu jalur tulis ke tiga penyimpanan, tanpa penimpa buta di layar, hapus rekening sampai nol, dan tidak ada situs web karangan), `check:sales` (45 kasus penyimpanan data penjualan: penggantian id struk pulang-pergi "/" → "_" → "/", penomoran sadar kedua bentuk, daftar tidak menimpa struk lama termasuk tabrakan lintas bentuk, kalimat status mengikuti hasil tulis, pemasangan sumber - POS menunggu penjualan sebelum menutup SPK, cermin tahan kuota, statusLogs toleran, dan rekonsiliasi 317 nomor struk ganda: identik vs konflik, nomor baru tidak menabrak siapa pun, penanda id disamakan, tautan SPK hanya bila waktunya jelas), `check:entity` (14 seksi, 86 kasus: kepemilikan tanggal, bagan akun per entitas, gerbang akun & jurnal, neraca awal dari angka simulasi pemilik, penolakan plan, saldo awal dan rekap bulanan tidak dihitung dua kali, laporan dibaca dari jurnal, kemurnian modul di Node, pemasangan layar, pajak per entitas tanpa tarif karangan, berkas unduhan sama dengan layar), `check:access` (seksi A–G mengunci delapan aturan wewenang + gerbang tiap layar + label yang menyesatkan; seksi H membandingkan setiap sel tabel `USER-ROLE.md` dengan hasil fungsi aslinya, `allowed()` Navbar yang dievaluasi dari sumbernya, dan gerbang pasang layar `App.tsx`), `check:branding`, `check:fixed-assets` (aset tetap: validasi isian, gerbang peran server, foto asli utuh + SHA-256, pemulihan cadangan tanpa menimpa kode milik aset lain, skema koleksi), `check:blueprint` (dokumen blueprint: keberadaan, gerbang DEVELOPER di UI & server, tidak ada rahasia di isi, dan sembilan angka struktural harus sama dengan hasil ukur repo — penjaga ini yang menegur kalau dokumennya tertinggal).
 
 Kebijakan proyek: kesalahan yang berulang diubah menjadi penjaga + aturan di `AGENTS.md`, bukan perbaikan satu kali. Setiap penambahan aturan hitung → tambahkan kasusnya di berkas `check-*` yang bersangkutan, jangan menguji manual saja.
 
@@ -381,13 +414,13 @@ Berkas yang sedang Anda baca ini adalah bagian dari sistem, bukan catatan sampin
 
 MULAI PROMPT
 
-Bangun aplikasi **BEJO Digital Print** (versi acuan 4.14.0): POS toko cetak digital satu pintu, React 19 + TypeScript + Vite 6 + Tailwind v4 di browser, Express 4 di server, PocketBase 0.28.1 sebagai basis data dan kanal realtime, Caddy reverse proxy + HTTPS, NSSM di Windows Server. Semua bahasa antarmuka Indonesia awam, pendek, tanpa istilah programmer, dan tanpa klaim status yang dikarang.
+Bangun aplikasi **BEJO Digital Print** (versi acuan 4.16.0): POS toko cetak digital satu pintu, React 19 + TypeScript + Vite 6 + Tailwind v4 di browser, Express 4 di server, PocketBase 0.28.1 sebagai basis data dan kanal realtime, Caddy reverse proxy + HTTPS, NSSM di Windows Server. Semua bahasa antarmuka Indonesia awam, pendek, tanpa istilah programmer, dan tanpa klaim status yang dikarang.
 
 Struktur wajib:
 - 1 modul frontend = 1 tab dari 12 tab (`pos`, `inventory`, `stock`, `agen`, `shift`, `spk`, `transactions`, `invoices`, `tax`, `marketing`, `customers`, `landing_editor`); tab dirender dari `src/App.tsx` dan difilter oleh fungsi `allowed(id)` di `src/components/Navbar.tsx`. Peran: DEVELOPER, OWNER, ADMIN, AGEN, KASIR, SPK. Wewenang per peran hidup di fungsi tunggal `src/utils/recordAccess.ts` + `src/utils/journalAccessPolicy.ts`, didaftar di `USER-ROLE.md`, dan tiap sel tabelnya dibandingkan penjaga `check:access` dengan kode (termasuk SPK: Katalog hanya melihat + Laporan hanya menu Laporan Penjualan, dengan seluruh format laporan tetap terbuka).
-- Server: `server.ts` (21 rute + wildcard SPA) + 9 modul rute (`journalApi`, `marketingApi`, `userAdmin`, `posAuth`, `devAuth`, `landingApi`, `pbSession`, `brandingApi`, `blueprintApi`) + 2 modul layanan (`staffStore`, `passwordHash`) = 54 rute API.
-- Data: 31 koleksi dari `scripts/create-pocketbase-collections.mjs` + 2 koleksi Jurnal yang dibuat saat boot (total 33). Setiap koleksi membawa `legacyId` dan kolom JSON `data`; `users`, `app_users`, `jurnal_config`, `jurnal_sheets` ber-aturan superuser.
-- Cloud client: **satu** berkas (`src/backend/pocketbaseBackend.ts`) memuat 39 kanal langganan, watchdog 15 detik, revive SSE 30 detik, reauth minimal 30 detik, outbox `bejo_pos_outbox_queue_v1` maksimum 500 entri, cermin 42 kunci localStorage `bejo_pos_*` di seluruh `src/`, dan Mode Lokal dengan IndexedDB. Komponen tidak boleh memanggil SDK PocketBase langsung dan tidak boleh membuat langganan sendiri.
+- Server: `server.ts` (21 rute + wildcard SPA) + 9 modul rute (`journalApi`, `marketingApi`, `userAdmin`, `posAuth`, `devAuth`, `landingApi`, `pbSession`, `brandingApi`, `blueprintApi`, `fixedAssetsApi`) + 2 modul layanan (`staffStore`, `passwordHash`) = 57 rute API.
+- Data: 32 koleksi dari `scripts/create-pocketbase-collections.mjs` + 2 koleksi Jurnal yang dibuat saat boot (total 34). Setiap koleksi membawa `legacyId` dan kolom JSON `data`; `users`, `app_users`, `jurnal_config`, `jurnal_sheets` ber-aturan superuser.
+- Cloud client: **satu** berkas (`src/backend/pocketbaseBackend.ts`) memuat 43 kanal langganan, watchdog 15 detik, revive SSE 30 detik, reauth minimal 30 detik, outbox `bejo_pos_outbox_queue_v1` maksimum 500 entri, cermin 43 kunci localStorage `bejo_pos_*` di seluruh `src/`, dan Mode Lokal dengan IndexedDB. Komponen tidak boleh memanggil SDK PocketBase langsung dan tidak boleh membuat langganan sendiri.
 - Cadangan: registry 39 domain (`src/utils/backupDomains.ts:81`) — payload, pratinjau, pemulihan perangkat, dan kirim ke server semuanya berputar dari daftar itu; akun login staf (nama masuk + kata sandi) tidak pernah ikut.
 
 Mesin perhitungan (satu aturan, dipakai UI dan ekspor bersama):

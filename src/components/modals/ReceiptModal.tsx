@@ -6,7 +6,6 @@ import { X, Printer, Share2, CheckCircle, Download, FileText, QrCode, Sliders } 
 import { Transaction, PrintSettings } from '../../types';
 import { formatRupiah, formatItemTransactionSpec } from '../../utils/formatters';
 import { getStoredStoreInfo, getStoredPrintSettings, saveStoredPrintSettings } from '../../utils/storage';
-import { exportReceiptToPDF, generateReceiptQRDataUrl } from '../../utils/receiptPdf';
 import { StoreLogo } from '../StoreLogo';
 import { PrintSettingsModal } from './PrintSettingsModal';
 import { printThermalElement } from '../../utils/thermalPrinter';
@@ -56,11 +55,17 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     if (isOpen && storeInfo.phone) {
-      generateReceiptQRDataUrl(storeInfo.phone).then((dataUrl) => {
-        setQrCodeDataUrl(dataUrl);
-      });
+      import('../../utils/receiptPdf')
+        .then((module) => module.generateReceiptQRDataUrl(storeInfo.phone))
+        .then((dataUrl) => { if (!cancelled) setQrCodeDataUrl(dataUrl); })
+        .catch((error: unknown) => {
+          console.error('[Receipt] Kode WhatsApp gagal dimuat:', error);
+          if (!cancelled) alert('Kode WhatsApp belum dapat dibuat. Struk tetap bisa dicetak.');
+        });
     }
+    return () => { cancelled = true; };
   }, [isOpen, storeInfo.phone]);
 
   // Auto print trigger if enabled in printSettings and invoked after checkout
@@ -96,6 +101,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   const handleDownloadPDF = async () => {
     setIsGeneratingPdf(true);
     try {
+      const { exportReceiptToPDF } = await import('../../utils/receiptPdf');
       await exportReceiptToPDF(transaction, true, qrCodeDataUrl || '');
     } catch (err) {
       console.error('Download PDF error:', err);
@@ -113,9 +119,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
 
     // Generate & download matching PDF receipt
     try {
+      const { exportReceiptToPDF } = await import('../../utils/receiptPdf');
       await exportReceiptToPDF(transaction, true, qrCodeDataUrl || '');
     } catch (err) {
-      console.warn('Auto download PDF notice:', err);
+      console.error('[Receipt] PDF untuk WhatsApp gagal:', err);
+      alert('Struk PDF belum dapat dibuat. Periksa koneksi lalu coba lagi.');
+      return;
     }
 
     let phone = transaction.customer.phone.replace(/[^0-9]/g, '');

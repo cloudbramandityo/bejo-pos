@@ -5,13 +5,15 @@
   Satu-satunya skrip deploy produksi untuk VPS Windows yang sudah live.
   Kebijakan: jangan membuat skrip deploy baru. Setiap kebutuhan deploy
   baru ditambahkan sebagai opsi/setting di skrip ini.
-  Marker: SECRETS-ROTATION-V1
+  Marker: SECRETS-ROTATION-V1 / DATA-PRESERVATION-V1
   Jalankan DI DALAM VPS lewat RDP sebagai Administrator:
 
       powershell -NoProfile -ExecutionPolicy Bypass -File C:\bejo-pos\deploy\deploy-vps.ps1 -Force
 
   Alur:
     1. Preflight: admin, folder aplikasi, service, Node/npm, .env, PocketBase, Caddy
+       Cadangan database native, data/, dan .env terenkripsi wajib selesai
+       sebelum source atau skema diubah. BackupRoot harus di luar AppDir.
     2. Unduh source terbaru dari GitHub (branch main) atau pakai source lokal
     3. Salin source tanpa menyentuh .env, data/, logs/, backups/, node_modules/, dist/
     3b. Bila diminta: setel PUBLIC_SITE, isi kredensial admin PocketBase,
@@ -26,7 +28,9 @@
        bila skema ini salah, karena semua tulis akun dari aplikasi akan gagal.
     6. Backup dist dan Caddyfile, lalu pasang Caddyfile (batas body 110MB)
     7. npm ci + build produksi
-    8. Restart service aplikasi, health check lokal, rollback otomatis bila gagal
+    8. Restart service aplikasi, verifikasi versi/mode production + database,
+       rollback build bila gagal; verifikasi seluruh id record lama setelah skema
+       dan setelah restart. Tidak memulihkan database secara otomatis.
     9. Verifikasi lokal: service, Jurnal, auth developer, broker PocketBase,
        Marketing, jalur SSE realtime PocketBase (PB_CONNECT benar-benar mengalir),
        dan isi direktori akun hasil proyeksi boot server
@@ -36,8 +40,9 @@
         terapkan dengan -ApplySalesReconciliation)
     12. Ringkasan hasil deploy
 
-  Data yang TIDAK disentuh:
-    .env, data/, logs/, backups/, database PocketBase
+  Data yang tidak ditimpa arsip source:
+    .env dan .env.*, data/, logs/, backups/, pb_data/
+    Tidak ada penghapusan koleksi atau impor ulang pada deploy biasa.
 
   Opsi:
     -AppDir C:\bejo-pos          Folder aplikasi di VPS
@@ -72,6 +77,7 @@
     -ApplySalesReconciliation    Implisit -ReconcileSales, lalu terapkan rencananya.
                                  Cadangan JSON seluruh record dibuat lebih dulu di
                                  <AppDir>\backups, dan hasilnya dibaca ulang.
+    -SelfTest                   Uji pelindung data tanpa menyentuh service/DB VPS.
 
   Catatan keamanan:
     - Nilai rahasia tidak pernah dicetak ke konsol.
@@ -120,7 +126,8 @@ param(
   [int]$DevPasswordLength = 10,
   [switch]$PurgePlaintextEnvBackups,
   [switch]$ReconcileSales,
-  [switch]$ApplySalesReconciliation
+  [switch]$ApplySalesReconciliation,
+  [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -540,6 +547,273 @@ function Move-ObsoleteBrandFiles([string]$AppDir, [string]$ArchiveRoot) {
   Write-Ok "$($found.Count) file usang dipindahkan ke $destination"
 }
 
+# DATA-PRESERVATION-V1: jangan menjalankan source lama yang menghapus data.
+function Assert-DeploymentSourceSafe {
+  param([string]$SourceRoot)
+  $deployPath = Join-Path $SourceRoot 'deploy\deploy-vps.ps1'
+  $finalizerPath = Join-Path $SourceRoot 'deploy\finish-deploy.ps1'
+  $appPath = Join-Path $SourceRoot 'src\App.tsx'
+  $runtimePath = Join-Path $SourceRoot 'server\runtimeEnvironment.ts'
+  if (-not (Test-Path -LiteralPath $deployPath) -or -not (Test-Path -LiteralPath $finalizerPath) -or
+      -not (Test-Path -LiteralPath $appPath) -or -not (Test-Path -LiteralPath $runtimePath)) {
+    throw 'Arsip source belum memuat jalur deploy yang melindungi data.'
+  }
+  $deployText = [System.IO.File]::ReadAllText($deployPath)
+  $finalizerText = [System.IO.File]::ReadAllText($finalizerPath)
+  if ($deployText -notmatch 'DATA-PRESERVATION-V1' -or
+      $deployText -notmatch 'function New-DeploymentDataBackup' -or
+      [System.IO.File]::ReadAllText($appPath) -notmatch 'DATA-PRESERVATION-V1' -or
+      [System.IO.File]::ReadAllText($runtimePath) -notmatch 'compiledServer' -or
+      $finalizerText -match '--drop|import-original-data|Set-EnvValue') {
+    throw 'Source tujuan masih memakai jalur deploy lama. Publikasikan perbaikan pelindung data lebih dulu; source VPS tidak ditimpa.'
+  }
+}
+
+function Get-PbSuperToken {
+  param([string]$BaseUrl, [string]$Email, [string]$Password)
+  $body = @{ identity = $Email; password = $Password } | ConvertTo-Json -Compress
+  foreach ($path in @('/api/collections/_superusers/auth-with-password', '/api/admins/auth-with-password')) {
+    try {
+      $resp = Invoke-RestMethod -Method Post -Uri "$BaseUrl$path" -ContentType 'application/json' -Body $body -TimeoutSec 15
+      if ($resp.token) { return $resp.token }
+    } catch { }
+  }
+  return $null
+}
+
+function Get-PbDataInventory {
+  param([string]$BaseUrl, [string]$Token)
+  $headers = @{ Authorization = $Token }
+  $inventory = @{}
+  $page = 1
+  do {
+    $collections = Invoke-RestMethod -Uri "$BaseUrl/api/collections?perPage=500&page=$page" -Headers $headers -TimeoutSec 30
+    if ($null -eq $collections.totalPages -or $null -eq $collections.items) { throw 'Daftar koleksi tidak dapat dinilai.' }
+    foreach ($collection in $collections.items) {
+      if ($collection.name.StartsWith('_') -or $collection.type -eq 'view') { continue }
+      $ids = [System.Collections.Generic.List[string]]::new()
+      $recordPage = 1
+      $name = [uri]::EscapeDataString($collection.name)
+      do {
+        $records = Invoke-RestMethod -Uri "$BaseUrl/api/collections/$name/records?perPage=500&page=$recordPage&fields=id" -Headers $headers -TimeoutSec 30
+        if ($null -eq $records.totalPages -or $null -eq $records.items) { throw "Record $name tidak dapat dinilai." }
+        foreach ($record in $records.items) {
+          if (-not $record.id) { throw "Record $name tidak membawa id." }
+          $ids.Add([string]$record.id)
+        }
+        $recordPage++
+      } while ($recordPage -le $records.totalPages)
+      $inventory[$collection.name] = $ids.ToArray()
+    }
+    $page++
+  } while ($page -le $collections.totalPages)
+  if ($inventory.Count -eq 0) { throw 'Tidak ada koleksi aplikasi yang dapat diverifikasi.' }
+  return $inventory
+}
+
+function Assert-PbDataPreserved {
+  param([hashtable]$Before, [hashtable]$After)
+  foreach ($name in $Before.Keys) {
+    if (-not $After.ContainsKey($name)) { throw "Koleksi lama $name hilang. Deploy tidak dinyatakan berhasil." }
+    $remaining = [System.Collections.Generic.HashSet[string]]::new([string[]]$After[$name])
+    $missing = @($Before[$name] | Where-Object { -not $remaining.Contains($_) })
+    if ($missing.Count -gt 0) { throw "$($missing.Count) record lama di $name hilang. Deploy tidak dinyatakan berhasil; cadangan tidak dipulihkan otomatis." }
+  }
+}
+
+function Write-PbInventorySummary {
+  param([hashtable]$Inventory, [string]$Path)
+  $counts = [ordered]@{}
+  foreach ($name in @($Inventory.Keys | Sort-Object)) { $counts[$name] = @($Inventory[$name]).Count }
+  $json = @{ checkedAt = (Get-Date).ToUniversalTime().ToString('o'); counts = $counts } | ConvertTo-Json -Depth 10
+  [System.IO.File]::WriteAllText($Path, $json, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Assert-ProductionHealth {
+  param($Health, [string]$ExpectedVersion)
+  if ($Health.mode -ne 'production' -or $Health.version -ne $ExpectedVersion -or $Health.pocketbase.reachable -ne $true) {
+    throw 'Versi/mode production atau koneksi database belum sesuai. HTTP 200 saja tidak membuktikan aplikasi memakai data VPS.'
+  }
+}
+
+function Test-PbBackupArchive {
+  param([string]$Path)
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($Path)
+  try {
+    $database = @($zip.Entries | Where-Object { $_.FullName -match '(^|/)data\.db$' -and $_.Length -ge 16 })
+    if ($database.Count -ne 1) { throw 'Cadangan tidak membawa satu database utama.' }
+    $stream = $database[0].Open()
+    try {
+      $header = New-Object byte[] 16
+      $read = 0
+      while ($read -lt 16) {
+        $part = $stream.Read($header, $read, 16 - $read)
+        if ($part -eq 0) { break }
+        $read += $part
+      }
+      if ($read -ne 16 -or [System.Text.Encoding]::ASCII.GetString($header) -ne "SQLite format 3`0") {
+        throw 'Database dalam cadangan tidak memiliki header SQLite yang sah.'
+      }
+    } finally { $stream.Dispose() }
+  } finally { $zip.Dispose() }
+}
+
+function Get-SourceCopyExclusions {
+  param([string]$SourceRoot, [string]$Destination, [string]$ArchiveRoot)
+  $directories = @('pb_data')
+  foreach ($root in @($SourceRoot, $Destination)) {
+    foreach ($name in @('.git', 'node_modules', 'dist', 'logs', 'backups', 'data', '.vscode', '.idea', '.development-data', '.development-pocketbase')) {
+      $directories += Join-Path $root $name
+    }
+  }
+  $directories += $ArchiveRoot
+  return @{
+    Directories = $directories
+    Files = @('.env', '.env.*', 'dev-server.log', 'URL-INTERNET.txt', 'config.migration.ps1')
+  }
+}
+
+function New-DeploymentDataBackup {
+  param([string]$ApplicationDir, [string]$ArchiveRoot, [string]$EnvironmentPath)
+  $applicationPath = [System.IO.Path]::GetFullPath($ApplicationDir).TrimEnd('\')
+  $archivePath = [System.IO.Path]::GetFullPath($ArchiveRoot).TrimEnd('\')
+  if ($archivePath.Equals($applicationPath, [StringComparison]::OrdinalIgnoreCase) -or
+      $archivePath.StartsWith("$applicationPath\", [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'BackupRoot wajib di luar folder aplikasi agar cadangan tidak ikut disalin atau dihapus saat deploy.'
+  }
+  $baseUrl = Get-EnvValue $EnvironmentPath 'POCKETBASE_UPSTREAM'
+  if (-not $baseUrl) { $baseUrl = Get-EnvValue $EnvironmentPath 'POCKETBASE_URL' }
+  if (-not $baseUrl) { $baseUrl = 'http://127.0.0.1:8090' }
+  $baseUrl = $baseUrl.TrimEnd('/')
+  $token = Get-PbSuperToken $baseUrl (Get-EnvValue $EnvironmentPath 'PB_ADMIN_EMAIL') (Get-EnvValue $EnvironmentPath 'PB_ADMIN_PASSWORD')
+  if (-not $token) { throw 'Cadangan wajib gagal: login admin PocketBase ditolak. Source dan data belum diperbarui.' }
+  $headers = @{ Authorization = $token }
+  $settings = Invoke-RestMethod -Uri "$baseUrl/api/settings" -Headers $headers -TimeoutSec 30
+  if ($settings.backups.s3.enabled -isnot [bool] -or $settings.s3.enabled -isnot [bool]) {
+    throw 'Lokasi penyimpanan cadangan/lampiran tidak dapat dinilai. Deploy dihentikan sebelum membuat cadangan.'
+  }
+  if ($settings.backups.s3.enabled -or $settings.s3.enabled) {
+    throw 'Penyimpanan S3 aktif. Cadangan lokal penuh harus disiapkan dan diperiksa sebelum deploy; tidak ada data yang dikirim ke layanan lain oleh skrip ini.'
+  }
+  $name = "deploy_${Stamp}_$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+  $directory = Join-Path $ArchiveRoot $name
+  New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
+  $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+  $acl.SetAccessRuleProtection($true, $false)
+  foreach ($sid in @('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) {
+    $identity = [System.Security.Principal.SecurityIdentifier]::new($sid)
+    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    $acl.AddAccessRule($rule)
+  }
+  Set-Acl -LiteralPath $directory -AclObject $acl
+  Add-Type -AssemblyName System.Security
+  $environmentBytes = [System.IO.File]::ReadAllBytes($EnvironmentPath)
+  $encrypted = [System.Security.Cryptography.ProtectedData]::Protect(
+    $environmentBytes, $null, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+  [System.IO.File]::WriteAllBytes((Join-Path $directory 'environment.dpapi'), $encrypted)
+  $restored = [System.Security.Cryptography.ProtectedData]::Unprotect(
+    $encrypted, $null, [System.Security.Cryptography.DataProtectionScope]::LocalMachine)
+  if ([Convert]::ToBase64String($restored) -cne [Convert]::ToBase64String($environmentBytes)) {
+    throw 'Cadangan konfigurasi terenkripsi tidak lolos pemeriksaan baca-ulang.'
+  }
+  $dataPath = Join-Path $ApplicationDir 'data'
+  if (Test-Path -LiteralPath $dataPath) {
+    Copy-Item -LiteralPath $dataPath -Destination (Join-Path $directory 'data') -Recurse -Force -ErrorAction Stop
+  }
+  $backupKey = "$name.zip"
+  Invoke-RestMethod -Method Post -Uri "$baseUrl/api/backups" -Headers $headers -ContentType 'application/json' -Body (@{ name = $backupKey } | ConvertTo-Json -Compress) -TimeoutSec 600 | Out-Null
+  $backups = Invoke-RestMethod -Uri "$baseUrl/api/backups" -Headers $headers -TimeoutSec 30
+  $remoteBackup = @($backups | Where-Object { $_.key -eq $backupKey -and $_.size -gt 0 })
+  if ($remoteBackup.Count -ne 1) { throw 'Cadangan native belum tersedia dengan ukuran yang dapat diverifikasi.' }
+  $fileToken = Invoke-RestMethod -Method Post -Uri "$baseUrl/api/files/token" -Headers $headers -TimeoutSec 30
+  if (-not $fileToken.token) { throw 'Token unduh cadangan tidak tersedia.' }
+  $backupPath = Join-Path $directory 'pocketbase.zip'
+  try {
+    Invoke-WebRequest -Uri "$baseUrl/api/backups/$backupKey`?token=$([uri]::EscapeDataString($fileToken.token))" -UseBasicParsing -OutFile $backupPath -TimeoutSec 600 | Out-Null
+  } catch {
+    throw 'Unduhan cadangan PocketBase gagal. Deploy dihentikan; token tidak dicetak.'
+  }
+  if ((Get-Item -LiteralPath $backupPath).Length -ne $remoteBackup[0].size) {
+    throw 'Ukuran cadangan hasil unduh berbeda dari arsip server. Deploy dihentikan.'
+  }
+  Test-PbBackupArchive $backupPath
+  $inventory = Get-PbDataInventory $baseUrl $token
+  Write-PbInventorySummary $inventory (Join-Path $directory 'records-before.json')
+  $manifest = @(Get-ChildItem -LiteralPath $directory -Recurse -File -Force | ForEach-Object {
+    @{ file = $_.FullName.Substring($directory.Length + 1); bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+  })
+  [System.IO.File]::WriteAllText((Join-Path $directory 'checksums.json'), ($manifest | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+  return @{ Directory = $directory; BaseUrl = $baseUrl; Token = $token; Inventory = $inventory }
+}
+
+if ($SelfTest) {
+  Assert-ProductionHealth @{ mode = 'production'; version = '1.2.3'; pocketbase = @{ reachable = $true } } '1.2.3'
+  foreach ($health in @(
+    @{ mode = 'development'; version = '1.2.3'; pocketbase = @{ reachable = $true } },
+    @{ mode = 'production'; version = '1.2.2'; pocketbase = @{ reachable = $true } },
+    @{ mode = 'production'; version = '1.2.3'; pocketbase = @{ reachable = $false } }
+  )) {
+    $rejected = $false
+    try { Assert-ProductionHealth $health '1.2.3' } catch { $rejected = $true }
+    if (-not $rejected) { throw 'SelfTest gagal: health tanpa data production diterima.' }
+  }
+  Assert-PbDataPreserved @{ products = @('old'); settings = @('saved') } @{ products = @('old', 'new'); settings = @('saved'); invoices = @() }
+  foreach ($after in @(@{ products = @('new'); settings = @('saved') }, @{ products = @('old') })) {
+    $rejected = $false
+    try { Assert-PbDataPreserved @{ products = @('old'); settings = @('saved') } $after } catch { $rejected = $true }
+    if (-not $rejected) { throw 'SelfTest gagal: kehilangan data diterima.' }
+  }
+  $testRoot = Join-Path $env:TEMP "bejo-deploy-selftest-$([guid]::NewGuid().ToString('N'))"
+  try {
+    $source = Join-Path $testRoot 'source'
+    $target = Join-Path $testRoot 'target'
+    foreach ($root in @($source, $target)) {
+      foreach ($relative in @('data', 'pb_data', 'src\data')) { New-Item -ItemType Directory -Path (Join-Path $root $relative) -Force | Out-Null }
+      foreach ($relative in @('.env', '.env.development.local', 'data\identity.json', 'pb_data\data.db', 'src\data\initial.ts')) {
+        [System.IO.File]::WriteAllText((Join-Path $root $relative), $(if ($root -eq $source) { 'new' } else { 'saved' }))
+      }
+    }
+    $excluded = Get-SourceCopyExclusions $source $target (Join-Path $testRoot 'backups')
+    & robocopy.exe $source $target /E /NFL /NDL /NJH /NJS /NP /XD $excluded.Directories /XF $excluded.Files | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw 'SelfTest gagal: robocopy.' }
+    foreach ($relative in @('.env', '.env.development.local', 'data\identity.json', 'pb_data\data.db')) {
+      if ([System.IO.File]::ReadAllText((Join-Path $target $relative)) -ne 'saved') { throw "SelfTest gagal: $relative ditimpa." }
+    }
+    if ([System.IO.File]::ReadAllText((Join-Path $target 'src\data\initial.ts')) -ne 'new') { throw 'SelfTest gagal: src/data ikut dikecualikan.' }
+    New-Item -ItemType Directory -Path (Join-Path $source 'deploy') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $source 'server') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $source 'deploy\deploy-vps.ps1'), 'DATA-PRESERVATION-V1; function New-DeploymentDataBackup {}')
+    [System.IO.File]::WriteAllText((Join-Path $source 'deploy\finish-deploy.ps1'), '& $deployScript -SkipSourceUpdate')
+    [System.IO.File]::WriteAllText((Join-Path $source 'src\App.tsx'), 'DATA-PRESERVATION-V1')
+    [System.IO.File]::WriteAllText((Join-Path $source 'server\runtimeEnvironment.ts'), 'compiledServer')
+    Assert-DeploymentSourceSafe $source
+    [System.IO.File]::WriteAllText((Join-Path $source 'deploy\finish-deploy.ps1'), 'node schema.mjs --drop')
+    $rejected = $false
+    try { Assert-DeploymentSourceSafe $source } catch { $rejected = $true }
+    if (-not $rejected) { throw 'SelfTest gagal: source deploy lama diterima.' }
+    [System.IO.File]::WriteAllText((Join-Path $source 'deploy\finish-deploy.ps1'), '& $deployScript -SkipSourceUpdate')
+    [System.IO.File]::WriteAllText((Join-Path $source 'src\App.tsx'), 'old startup')
+    $rejected = $false
+    try { Assert-DeploymentSourceSafe $source } catch { $rejected = $true }
+    if (-not $rejected) { throw 'SelfTest gagal: penyalinan skrip deploy saja menerima App lama.' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = Join-Path $testRoot 'valid.zip'
+    [System.IO.File]::WriteAllText((Join-Path $source 'pb_data\data.db'), "SQLite format 3`0")
+    [System.IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $source 'pb_data'), $archive)
+    Test-PbBackupArchive $archive
+    $invalid = Join-Path $testRoot 'invalid.zip'
+    [System.IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $source 'data'), $invalid)
+    $rejected = $false
+    try { Test-PbBackupArchive $invalid } catch { $rejected = $true }
+    if (-not $rejected) { throw 'SelfTest gagal: arsip tanpa database diterima.' }
+    Write-Ok 'SelfTest: record lama utuh, kehilangan ditolak, salinan runtime terlindungi, src/data diperbarui, dan arsip diperiksa.'
+  } finally {
+    if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+  }
+  exit 0
+}
+
 # ----------------------------------------------------------- preflight
 Write-Host '==================================================================' -ForegroundColor DarkCyan
 Write-Host ' BEJO Digital Print - UNIVERSAL DEPLOY VPS WINDOWS' -ForegroundColor Cyan
@@ -577,7 +851,7 @@ $localHealthUrl = "$localBaseUrl/api/health"
 
 New-Item -ItemType Directory -Path (Join-Path $AppDir 'logs'), (Join-Path $AppDir 'data'), $BackupRoot -Force | Out-Null
 try {
-  $probe = Join-Path $AppDir 'data\.deploy-write-test'
+  $probe = Join-Path $AppDir "data\.deploy-write-test-$([guid]::NewGuid().ToString('N'))"
   [System.IO.File]::WriteAllText($probe, 'ok')
   Remove-Item $probe -Force
   Write-Ok 'Folder logs/, data/, dan backups/ siap.'
@@ -614,6 +888,15 @@ if ($pbService) {
   }
 } else {
   Write-Warn2 'Service PocketBase tidak ditemukan. Pastikan database berjalan.'
+}
+
+Write-Step 'Cadangan wajib sebelum perubahan source, konfigurasi, atau skema'
+Write-Warn2 'Hentikan input dan perubahan data toko selama deploy; jangan hapus data Chrome/Edge.'
+try {
+  $dataPreservation = New-DeploymentDataBackup $AppDir $BackupRoot $envPath
+  Write-Ok "Cadangan database, berkas data/, dan konfigurasi terenkripsi: $($dataPreservation.Directory)"
+} catch {
+  Fail "Cadangan wajib tidak selesai. Deploy dibatalkan sebelum pembaruan: $($_.Exception.Message)"
 }
 
 # ----------------------------------------------------------- source
@@ -756,6 +1039,7 @@ if (-not $SkipSourceUpdate) {
     Where-Object { Test-Path (Join-Path $_.FullName 'package.json') } |
     Select-Object -First 1
   if (-not $sourceRoot) { Fail 'Struktur source tidak valid (package.json tidak ditemukan).' }
+  try { Assert-DeploymentSourceSafe $sourceRoot.FullName } catch { Fail $_.Exception.Message }
 
   # robocopy /E tidak pernah menghapus berkas yang sudah hilang dari branch, jadi
   # sisa versi lama bisa ikut diperiksa (dan menggagalkan build) di VPS.
@@ -774,20 +1058,9 @@ if (-not $SkipSourceUpdate) {
     }
   }
 
-  # Hanya folder runtime di root aplikasi yang dilindungi.
-  $excludeDirs = @(
-    (Join-Path $AppDir '.git'),
-    (Join-Path $AppDir 'node_modules'),
-    (Join-Path $AppDir 'dist'),
-    (Join-Path $AppDir 'logs'),
-    (Join-Path $AppDir 'backups'),
-    (Join-Path $AppDir 'data'),
-    (Join-Path $AppDir '.vscode'),
-    (Join-Path $AppDir '.idea')
-  )
-  $excludeFiles = @('.env', 'dev-server.log', 'URL-INTERNET.txt', 'config.migration.ps1')
+  $excluded = Get-SourceCopyExclusions $sourceRoot.FullName $AppDir $BackupRoot
   $robocopyArgs = @($sourceRoot.FullName, $AppDir, '/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD') +
-    $excludeDirs + @('/XF') + $excludeFiles
+    $excluded.Directories + @('/XF') + $excluded.Files
   & robocopy.exe @robocopyArgs | Out-Null
   if ($LASTEXITCODE -ge 8) { Fail "Gagal menyalin source (robocopy exit $LASTEXITCODE)." }
 
@@ -807,6 +1080,7 @@ if (-not $SkipSourceUpdate) {
   Write-Ok 'Source diperbarui. .env, data/, logs/, dan dist/ lama dipertahankan.'
 } else {
   Write-Warn2 'Source update dilewati (-SkipSourceUpdate).'
+  try { Assert-DeploymentSourceSafe $AppDir } catch { Fail $_.Exception.Message }
 }
 
 if ($runningScriptBackup) {
@@ -1094,19 +1368,6 @@ if ($missingMarketing.Count -gt 0) {
 # Bila salah satu tidak sesuai, SEMUA tulis akun dari aplikasi gagal dengan
 # "Only superusers can perform this action." dan akun baru hilang saat refresh.
 # ---------------------------------------------------------------------------
-function Get-PbSuperToken {
-  param([string]$BaseUrl, [string]$Email, [string]$Password)
-  $body = @{ identity = $Email; password = $Password } | ConvertTo-Json -Compress
-  foreach ($path in @('/api/collections/_superusers/auth-with-password', '/api/admins/auth-with-password')) {
-    # Kedua jalur dicoba diam-diam (versi PocketBase lama); pesan error tidak dicetak.
-    try {
-      $resp = Invoke-RestMethod -Method Post -Uri "$BaseUrl$path" -ContentType 'application/json' -Body $body -TimeoutSec 15
-      if ($resp.token) { return $resp.token }
-    } catch { }
-  }
-  return $null
-}
-
 function Get-PbCollectionMeta {
   param([string]$BaseUrl, [string]$Token, [string]$Name)
   try {
@@ -1228,6 +1489,13 @@ if ($SkipPbHardening) {
       $pbAccountSchemaStatus = "OK ($pbDirectoryCount baris direktori)"
     }
   }
+}
+
+try {
+  Assert-PbDataPreserved $dataPreservation.Inventory (Get-PbDataInventory $dataPreservation.BaseUrl $dataPreservation.Token)
+  Write-Ok 'Seluruh id record lama tetap ada setelah pembaruan skema.'
+} catch {
+  Fail "Verifikasi data setelah skema gagal: $($_.Exception.Message) Cadangan: $($dataPreservation.Directory)"
 }
 
 # ----------------------------------------------------------- backup
@@ -1390,7 +1658,16 @@ if (-not (Wait-AppHealth $localHealthUrl 30)) {
   }
   Fail 'Deploy gagal dan tidak ada build lama untuk rollback.'
 }
-Write-Ok "Aplikasi sehat di $localHealthUrl"
+try {
+  $expectedVersion = (Get-Content -LiteralPath (Join-Path $AppDir 'package.json') -Raw | ConvertFrom-Json).version
+  Assert-ProductionHealth (Invoke-RestMethod -Uri $localHealthUrl -TimeoutSec 30) $expectedVersion
+} catch {
+  if (Restore-Dist $distBackup $distPath) {
+    try { Restart-Service -Name $ServiceName -Force } catch { Write-Warn2 'Service belum berhasil direstart setelah rollback.' }
+  }
+  Fail "Health production tidak lolos; database tidak dipulihkan atau ditimpa: $($_.Exception.Message)"
+}
+Write-Ok "Versi production dan koneksi database sesuai di $localHealthUrl"
 
 if ($doCaddy) {
   $caddyService = Get-Service -Name 'Caddy' -ErrorAction SilentlyContinue
@@ -1754,6 +2031,15 @@ if ($SkipPublicCheck) {
   } catch {
     Write-Warn2 "URL publik tidak valid: $($_.Exception.Message)"
   }
+}
+
+try {
+  $afterInventory = Get-PbDataInventory $dataPreservation.BaseUrl $dataPreservation.Token
+  Assert-PbDataPreserved $dataPreservation.Inventory $afterInventory
+  Write-PbInventorySummary $afterInventory (Join-Path $dataPreservation.Directory 'records-after.json')
+  Write-Ok 'Seluruh id record lama tetap ada setelah aplikasi diperbarui. Tidak perlu impor ulang data.'
+} catch {
+  Fail "Verifikasi data akhir gagal: $($_.Exception.Message) Cadangan: $($dataPreservation.Directory)"
 }
 
 # ------------------------------- rekonsiliasi nomor struk penjualan (opsional)

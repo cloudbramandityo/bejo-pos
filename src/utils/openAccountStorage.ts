@@ -5,8 +5,14 @@
  */
 
 import { InvoiceItem, SpkOrder } from '../types';
+import { saveOpenAccountCustomerConfigCloud } from '../backend/pocketbaseBackend';
 
 const STORAGE_KEY_OPEN_ACCOUNT_CONFIGS = 'bejo_open_account_configs';
+
+export function subscribeOpenAccountChanges(listener: () => void): () => void {
+  window.addEventListener('bejo_open_account_configs_updated', listener);
+  return () => window.removeEventListener('bejo_open_account_configs_updated', listener);
+}
 
 export interface OpenAccountCustomerConfig {
   customerId: string;
@@ -54,6 +60,7 @@ export function saveStoredOpenAccountConfigs(configs: Record<string, OpenAccount
   } catch (err) {
     console.error('Gagal menyimpan bejo_open_account_configs:', err);
   }
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('bejo_open_account_configs_updated'));
 }
 
 /**
@@ -91,11 +98,14 @@ export function updateOpenAccountConfigForCustomer(
   const updated: OpenAccountCustomerConfig = {
     ...current,
     ...updates,
+    customerId,
     updatedAt: Date.now()
   };
 
   configs[customerId] = updated;
   saveStoredOpenAccountConfigs(configs);
+  void saveOpenAccountCustomerConfigCloud(customerId, updated).catch((error: unknown) =>
+    console.error('[Tagihan] Penyesuaian belum terkirim:', error));
 
   window.dispatchEvent(
     new CustomEvent('bejo_open_account_configs_updated', {
@@ -114,6 +124,8 @@ export function clearOpenAccountConfigForCustomer(customerId: string): void {
   if (configs[customerId]) {
     delete configs[customerId];
     saveStoredOpenAccountConfigs(configs);
+    void saveOpenAccountCustomerConfigCloud(customerId, null).catch((error: unknown) =>
+      console.error('[Tagihan] Penghapusan penyesuaian belum terkirim:', error));
 
     window.dispatchEvent(
       new CustomEvent('bejo_open_account_configs_updated', {

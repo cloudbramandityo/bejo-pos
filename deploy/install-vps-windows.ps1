@@ -208,8 +208,7 @@ $nodeExe = (Get-Command node).Source
 & $nssm set $ServiceName DisplayName "BEJO Digital Print (Node)" | Out-Null
 & $nssm set $ServiceName Description "Aplikasi POS BEJO Digital Print - otomatis start & restart" | Out-Null
 & $nssm set $ServiceName AppDirectory $AppDir | Out-Null
-& $nssm set $ServiceName AppEnvironmentExtra "NODE_ENV=production" | Out-Null
-& $nssm set $ServiceName AppEnvironmentExtra "PORT=3000" | Out-Null
+& $nssm set $ServiceName AppEnvironmentExtra "NODE_ENV=production" "PORT=3000" | Out-Null
 & $nssm set $ServiceName AppStdout "$AppDir\logs\stdout.log" | Out-Null
 & $nssm set $ServiceName AppStderr "$AppDir\logs\stderr.log" | Out-Null
 & $nssm set $ServiceName AppRotateFiles 1 | Out-Null

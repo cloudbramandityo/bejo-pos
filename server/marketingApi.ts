@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { APP_NAME } from '../src/config/brand';
+import { MARKETING_SERVER_MAX_IMAGE_BYTES, MARKETING_SERVER_MAX_VIDEO_BYTES } from '../src/utils/marketingMedia';
 
 type Channel = 'Meta' | 'TikTok' | 'Shopee';
 
@@ -76,7 +77,7 @@ function mediaBuffer(creative: any, kind: 'image' | 'video') {
   }
   const buffer = Buffer.from(base64, 'base64');
   if (!buffer.length) throw new MarketingError('File media kosong atau tidak valid.', 400);
-  const maxBytes = kind === 'video' ? 70 * 1024 * 1024 : 12 * 1024 * 1024;
+  const maxBytes = kind === 'video' ? MARKETING_SERVER_MAX_VIDEO_BYTES : MARKETING_SERVER_MAX_IMAGE_BYTES;
   if (buffer.length > maxBytes) {
     throw new MarketingError(
       kind === 'video'
@@ -954,7 +955,9 @@ interface ShopeeTokenRecord {
   expiresAt: number;
 }
 
-const SHOPEE_TOKEN_FILE = join(process.cwd(), 'data', 'shopee-tokens.json');
+function shopeeTokenFile(): string {
+  return join(process.cwd(), process.env.NODE_ENV === 'development' ? '.development-data' : 'data', 'shopee-tokens.json');
+}
 const SHOPEE_FOUR_HOURS = 4 * 60 * 60 * 1000;
 let shopeeTokenCache: Record<string, ShopeeTokenRecord> | null = null;
 const shopeeRefreshInFlight = new Map<string, Promise<ShopeeTokenRecord>>();
@@ -962,7 +965,7 @@ const shopeeRefreshInFlight = new Map<string, Promise<ShopeeTokenRecord>>();
 async function loadShopeeTokens(): Promise<Record<string, ShopeeTokenRecord>> {
   if (shopeeTokenCache) return shopeeTokenCache;
   try {
-    const raw = await fs.readFile(SHOPEE_TOKEN_FILE, 'utf8');
+    const raw = await fs.readFile(shopeeTokenFile(), 'utf8');
     const parsed = JSON.parse(raw);
     shopeeTokenCache = parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
@@ -975,8 +978,8 @@ async function saveShopeeToken(shopId: string, record: ShopeeTokenRecord): Promi
   const cache = await loadShopeeTokens();
   cache[shopId] = record;
   try {
-    await fs.mkdir(join(process.cwd(), 'data'), { recursive: true });
-    await fs.writeFile(SHOPEE_TOKEN_FILE, JSON.stringify(cache, null, 2), { mode: 0o600 });
+    await fs.mkdir(join(process.cwd(), process.env.NODE_ENV === 'development' ? '.development-data' : 'data'), { recursive: true });
+    await fs.writeFile(shopeeTokenFile(), JSON.stringify(cache, null, 2), { mode: 0o600 });
   } catch (err) {
     console.error('[Marketing] Gagal menyimpan token Shopee:', err instanceof Error ? err.message : err);
   }

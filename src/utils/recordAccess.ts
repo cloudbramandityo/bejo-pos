@@ -76,6 +76,16 @@ export function canDownloadBlueprint(role?: UserRole | string | null): boolean {
   return normalizeRole(role) === 'DEVELOPER';
 }
 
+/**
+ * Wewenang mencatat aset tetap baru (tab Stok -> Penambahan Aset): DEVELOPER,
+ * ADMIN, OWNER. Server menegakkan aturan yang sama di server/fixedAssetsApi.ts
+ * (403 untuk peran lain), jadi gerbang ini bukan hanya tampilan.
+ */
+export function canManageFixedAssets(role?: UserRole | string | null): boolean {
+  const normalized = normalizeRole(role);
+  return normalized === 'DEVELOPER' || normalized === 'ADMIN' || normalized === 'OWNER';
+}
+
 function normalizeRole(role?: UserRole | string | null): string {
   return String(role ?? '').trim().toUpperCase();
 }

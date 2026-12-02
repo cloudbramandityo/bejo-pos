@@ -15,7 +15,6 @@ import {
   getTransactionsForShift,
   getNetCashAmount
 } from '../../utils/formatters';
-import { exportTransactionsToExcel } from '../../utils/excelExport';
 import { StoreLogo } from '../StoreLogo';
 
 interface ShiftModalProps {
@@ -68,6 +67,7 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
   const [operationalNotes, setOperationalNotes] = useState<string>('');
   const [actualEndingCash, setActualEndingCash] = useState<string>('0');
   const [closingNotes, setClosingNotes] = useState('');
+  const [isClosing, setIsClosing] = useState(false);
 
   if (!isOpen) return null;
 
@@ -97,10 +97,14 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
     onClose();
   };
 
-  const handleCloseShiftSubmit = (e: React.FormEvent) => {
+  const handleCloseShiftSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (confirm('Apakah Anda yakin ingin menutup shift kasir ini dan merekap laporan kas? Laporan Excel akan otomatis di-download.')) {
+    if (isClosing) return;
+    if (!confirm('Apakah Anda yakin ingin menutup shift kasir ini dan merekap laporan kas? Laporan Excel akan otomatis di-download.')) return;
+    setIsClosing(true);
+    try {
       if (shiftTransactions.length > 0) {
+        const { exportTransactionsToExcel } = await import('../../utils/excelExport');
         exportTransactionsToExcel(
           shiftTransactions,
           `Laporan_Rekap_Shift_${activeShift?.cashierName || 'Kasir'}_${activeShift?.id || 'Shift'}`
@@ -108,6 +112,11 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
       }
       onCloseShift(numEndingCash, closingNotes, numOperationalExpenses, operationalNotes);
       onClose();
+    } catch (error) {
+      console.error('[Shift] Rekap penutupan gagal:', error);
+      alert('Rekap shift belum dapat disimpan. Periksa koneksi lalu coba lagi.');
+    } finally {
+      setIsClosing(false);
     }
   };
 
@@ -325,9 +334,10 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                 type="button"
                 id="btn-konfirmasi-tutup-shift"
                 onClick={handleCloseShiftSubmit}
+                disabled={isClosing}
                 className="px-5 py-2.5 bg-red-600 hover:bg-red-700 active:scale-95 text-white font-bold text-xs rounded-xl shadow-md transition-all cursor-pointer"
               >
-                Tutup Shift & Rekap Kas
+                {isClosing ? 'Menyiapkan rekap...' : 'Tutup Shift & Rekap Kas'}
               </button>
             </div>
           </div>

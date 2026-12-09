@@ -12,7 +12,10 @@ import { registerDevAuthRoutes } from "./server/devAuth";
 import { registerPbSessionRoutes } from "./server/pbSession";
 import { getPosSession, registerPosAuthRoutes } from "./server/posAuth";
 import { registerUserAdminRoutes, ensureStaffDirectory } from "./server/userAdmin";
-import { ensureSyncAccount } from "./server/staffStore";
+import { ensureSyncAccount, runAsAdmin, adminConfigured, filterValue } from "./server/staffStore";
+import { resolveAppId, toStoredDocId } from "./src/utils/appRecordId";
+import { sanitizeForDb } from "./src/utils/dbSanitize";
+import { isDummyInvoice, filterOutDummyInvoices, mergeInvoiceLists } from "./src/utils/invoiceStorage";
 import {
   registerLandingRoutes,
   getPublishedLandingIdentity,
@@ -1110,7 +1113,12 @@ async function loadServerInvoicesFromDisk() {
     const data = await fs.readFile(INVOICES_DATA_FILE, 'utf-8');
     const parsed = JSON.parse(data);
     if (!Array.isArray(parsed)) throw new Error('Format database invoice bukan array.');
-    serverInvoices = parsed;
+    const cleaned = filterOutDummyInvoices(parsed);
+    serverInvoices = cleaned;
+    if (cleaned.length !== parsed.length) {
+      await atomicWriteJson(INVOICES_DATA_FILE, serverInvoices);
+      console.log(`[Invoice Storage] ${parsed.length - cleaned.length} data contoh bawaan dibersihkan dari database disk.`);
+    }
   } catch (err: any) {
     serverInvoices = [];
     if (err?.code !== 'ENOENT') {
@@ -1154,6 +1162,7 @@ let invoicePersistQueue: Promise<void> = Promise.resolve();
 function persistServerInvoicesToDisk(): Promise<void> {
   const task = invoicePersistQueue.then(async () => {
     await ensureDataDirExists();
+    serverInvoices = filterOutDummyInvoices(serverInvoices);
     await atomicWriteJson(INVOICES_DATA_FILE, serverInvoices);
   });
   invoicePersistQueue = task.catch((err) => {
@@ -1175,12 +1184,241 @@ function persistServerInvoiceIdentityToDisk(): Promise<void> {
   return task;
 }
 
+// =========================================================================
+// SINKRONISASI DUA ARAH SERVER DISK <-> POCKETBASE INVOICES
+// Memastikan data tersimpan di server & aplikasi tetap utuh meski satu sisi
+// sempat kosong atau tertimpa contoh bawaan.
+// Catatan: penghapusan record dummy di PocketBase hanya dilakukan bila
+// purgeDummyInPb = true (atau lewat langkah pembersihan pasca Assert-PbDataPreserved
+// pada skrip deploy) agar jumlah id record sebelum/sesudah restart tetap cocok.
+// =========================================================================
+function pbRecordToServerInvoice(record: any): ServerInvoice | null {
+  if (!record || typeof record !== 'object') return null;
+  const mirror = record.data && typeof record.data === 'object' ? record.data : null;
+  const out: any = mirror ? { ...record, ...mirror } : { ...record };
+  delete out.data;
+  delete out.collectionId;
+  delete out.collectionName;
+  delete out.expand;
+  out.id = resolveAppId(record) || out.id;
+  if (!out.id || !out.documentNumber) return null;
+  return out as ServerInvoice;
+}
+
+async function upsertInvoiceInPb(pb: any, inv: ServerInvoice, knownRecordId?: string): Promise<void> {
+  if (isDummyInvoice(inv)) return;
+  const service = pb.collection('invoices');
+  const safeDocId = toStoredDocId(inv.id);
+  const clean = sanitizeForDb(inv);
+  const payload: Record<string, any> = {
+    ...clean,
+    legacyId: safeDocId,
+    data: clean,
+  };
+  delete payload.id;
+
+  if (knownRecordId) {
+    try {
+      await service.update(knownRecordId, payload, { requestKey: null });
+      return;
+    } catch (err: any) {
+      if (err?.status !== 404) throw err;
+    }
+  }
+
+  const candidates = safeDocId !== inv.id ? [safeDocId, inv.id] : [safeDocId];
+  for (const cid of candidates) {
+    const existing = await service.getList(1, 1, {
+      filter: `legacyId = "${filterValue(cid)}"`,
+      requestKey: null,
+    });
+    if (existing.items[0]) {
+      await service.update(existing.items[0].id, payload, { requestKey: null });
+      return;
+    }
+  }
+
+  if (/^[a-z0-9]{15}$/.test(safeDocId)) {
+    try {
+      await service.update(safeDocId, payload, { requestKey: null });
+      return;
+    } catch (err: any) {
+      if (err?.status !== 404) throw err;
+    }
+  }
+
+  await service.create(payload, { requestKey: null });
+}
+
+async function deleteInvoiceInPb(pb: any, appId: string): Promise<void> {
+  const service = pb.collection('invoices');
+  const safeDocId = toStoredDocId(appId);
+  const candidates = safeDocId !== appId ? [safeDocId, appId] : [safeDocId];
+  for (const cid of candidates) {
+    const existing = await service.getList(1, 1, {
+      filter: `legacyId = "${filterValue(cid)}"`,
+      requestKey: null,
+    });
+    if (existing.items[0]) {
+      await service.delete(existing.items[0].id, { requestKey: null });
+      return;
+    }
+  }
+  if (/^[a-z0-9]{15}$/.test(safeDocId)) {
+    try {
+      await service.delete(safeDocId, { requestKey: null });
+    } catch (err: any) {
+      if (err?.status !== 404) throw err;
+    }
+  }
+}
+
+async function syncServerInvoiceToPb(inv: ServerInvoice): Promise<void> {
+  if (!adminConfigured() || isDummyInvoice(inv)) return;
+  try {
+    await runAsAdmin(async (pb) => {
+      await upsertInvoiceInPb(pb, inv);
+    });
+  } catch (err) {
+    console.warn('[Invoice Sync] Gagal mengirim perubahan invoice ke PocketBase:', inv.id, (err as Error)?.message || err);
+  }
+}
+
+async function deleteServerInvoiceFromPb(appId: string): Promise<void> {
+  if (!adminConfigured() || !appId) return;
+  try {
+    await runAsAdmin(async (pb) => {
+      await deleteInvoiceInPb(pb, appId);
+    });
+  } catch (err) {
+    console.warn('[Invoice Sync] Gagal menghapus invoice di PocketBase:', appId, (err as Error)?.message || err);
+  }
+}
+
+let pbInvoicesReconciled = false;
+let pbInvoicesReconcileInflight: Promise<void> | null = null;
+let pbInvoicesLastAttemptAt = 0;
+
+async function reconcileInvoicesWithPocketBase(force = false, purgeDummyInPb = false): Promise<void> {
+  await invoicesReady;
+  if (!adminConfigured()) {
+    pbInvoicesReconciled = true;
+    return;
+  }
+  if (pbInvoicesReconciled && !force) return;
+  if (!force && Date.now() - pbInvoicesLastAttemptAt < 10_000) return;
+  if (pbInvoicesReconcileInflight) return pbInvoicesReconcileInflight;
+
+  pbInvoicesLastAttemptAt = Date.now();
+  pbInvoicesReconcileInflight = (async () => {
+    await runAsAdmin(async (pb) => {
+      const pbRawRecords = await pb.collection('invoices').getFullList({
+        batch: 500,
+        requestKey: null,
+      });
+
+      const pbRealInvoices: ServerInvoice[] = [];
+      const pbDummyRecords: Array<{ recordId: string; appId: string }> = [];
+      const pbByAppId = new Map<string, { recordId: string; updatedAt: number }>();
+
+      for (const rec of pbRawRecords) {
+        const converted = pbRecordToServerInvoice(rec);
+        if (!converted) continue;
+        if (isDummyInvoice(converted)) {
+          pbDummyRecords.push({ recordId: String(rec.id), appId: converted.id });
+          continue;
+        }
+        pbRealInvoices.push(converted);
+        pbByAppId.set(converted.id, {
+          recordId: String(rec.id),
+          updatedAt: Number(converted.updatedAt || 0),
+        });
+      }
+
+      // 1. Data contoh bawaan di PocketBase hanya dihapus bila purgeDummyInPb = true
+      let purgedDummyCount = 0;
+      if (purgeDummyInPb) {
+        for (const dummy of pbDummyRecords) {
+          try {
+            await pb.collection('invoices').delete(dummy.recordId, { requestKey: null });
+            purgedDummyCount += 1;
+          } catch (delErr) {
+            console.warn('[Invoice Sync] Gagal menghapus data contoh dari PocketBase:', dummy.appId, delErr);
+          }
+        }
+      }
+
+      // 2. Gabungkan seluruh invoice nyata dari PocketBase & disk server tanpa kehilangan data
+      const diskRealInvoices = filterOutDummyInvoices(serverInvoices);
+      const merged = mergeInvoiceLists(pbRealInvoices as any, diskRealInvoices as any) as unknown as ServerInvoice[];
+
+      // 3. Pulihkan invoice yang hanya ada di disk atau lebih baru ke PocketBase
+      let pushedToPb = 0;
+      for (const inv of merged) {
+        const pbEntry = pbByAppId.get(inv.id);
+        if (!pbEntry || Number(inv.updatedAt || 0) > pbEntry.updatedAt) {
+          await upsertInvoiceInPb(pb, inv, pbEntry?.recordId);
+          pushedToPb += 1;
+        }
+      }
+
+      const diskSig = JSON.stringify(diskRealInvoices.map((i) => `${i.id}:${i.updatedAt || 0}:${i.status}:${i.amountPaid}`));
+      const mergedSig = JSON.stringify(merged.map((i) => `${i.id}:${i.updatedAt || 0}:${i.status}:${i.amountPaid}`));
+      if (diskSig !== mergedSig || diskRealInvoices.length !== serverInvoices.length) {
+        serverInvoices = merged;
+        await persistServerInvoicesToDisk();
+      }
+
+      if (purgedDummyCount > 0 || pushedToPb > 0 || diskSig !== mergedSig || pbDummyRecords.length > 0) {
+        console.log(
+          `[Invoice Sync] Rekonsiliasi selesai: ${merged.length} invoice nyata, ${purgedDummyCount} data contoh dibersihkan (${pbDummyRecords.length} terdeteksi di PB), ${pushedToPb} dipulihkan ke PocketBase.`
+        );
+      }
+      pbInvoicesReconciled = true;
+    });
+  })()
+    .catch((err) => {
+      console.warn('[Invoice Sync] Rekonsiliasi dengan PocketBase ditunda:', (err as Error)?.message || err);
+    })
+    .finally(() => {
+      pbInvoicesReconcileInflight = null;
+    });
+
+  return pbInvoicesReconcileInflight;
+}
+
+async function ensureInvoicesReconciledWithinTimeout(timeoutMs = 2500): Promise<void> {
+  if (pbInvoicesReconciled || !adminConfigured()) return;
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    reconcileInvoicesWithPocketBase(false),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+}
+
+async function findServerInvoiceWithFallback(id: string): Promise<ServerInvoice | undefined> {
+  let found = serverInvoices.find((inv) => inv.id === id);
+  if (!found && adminConfigured()) {
+    await reconcileInvoicesWithPocketBase(true);
+    found = serverInvoices.find((inv) => inv.id === id);
+  }
+  return found;
+}
+
 // Sanitizer string untuk mencegah serangan injeksi dan script berbahaya
 function sanitizeText(input: any): string {
   if (typeof input !== 'string') return '';
   return input
     .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
     .trim();
+}
+
+function sanitizeSafeInvoiceId(input: unknown): string {
+  const raw = typeof input === 'string' ? input.trim() : '';
+  return /^[A-Za-z0-9_/-]{3,120}$/.test(raw) ? raw : '';
 }
 
 // Fungsi kalkulasi finansial standar akuntansi (DPP, PPN 11%, Diskon, Grand Total)
@@ -1207,7 +1445,12 @@ function calculateBackendInvoiceFinancials(
       discAmt = Math.min(rawTotal, Number(item.discountAmount) || 0);
     }
 
-    const cleanItemTotal = Math.max(0, rawTotal - discAmt);
+    const calculatedNet = Math.max(0, rawTotal - discAmt);
+    const storedTotal = Number(item.totalPrice);
+    const cleanItemTotal =
+      Number.isFinite(storedTotal) && (storedTotal !== 0 || rawTotal === 0)
+        ? Math.max(0, storedTotal)
+        : calculatedNet;
     subtotal += rawTotal;
     totalDiscount += discAmt;
     if (item.isTaxable !== false) {
@@ -1279,8 +1522,20 @@ function generateSequentialNumber(type: 'PROFORMA' | 'COMMERCIAL', customPrefix?
   return `${pattern}${nextSeqStr}${cleanSuffix}`;
 }
 
-// Tunggu database invoice selesai dimuat sebelum melayani request invoice.
-app.use("/api/invoices", async (_req, res, next) => {
+// Tunggu database invoice selesai dimuat dan periksa hak akses sebelum melayani request invoice.
+app.use("/api/invoices", async (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const session = getPosSession(req);
+    if (!session || !ADMIN_ROLES.has(session.role)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN',
+        error: 'Perubahan dokumen invoice hanya dapat dilakukan oleh Developer, Admin, atau Owner.',
+      });
+      return;
+    }
+  }
   try {
     await invoicesReady;
   } catch (err) {
@@ -1295,10 +1550,11 @@ app.use("/api/invoices", async (_req, res, next) => {
 });
 
 // 1. API: Ambil Daftar Invoice (Filter by Type, Status, Search)
-app.get("/api/invoices", (req, res) => {
+app.get("/api/invoices", async (req, res) => {
   try {
+    await ensureInvoicesReconciledWithinTimeout();
     const { type, status, search } = req.query;
-    let list = [...serverInvoices];
+    let list = filterOutDummyInvoices([...serverInvoices]);
 
     if (type && typeof type === 'string') {
       list = list.filter(inv => inv.documentType.toUpperCase() === type.toUpperCase());
@@ -1324,6 +1580,7 @@ app.get("/api/invoices", (req, res) => {
     res.json({
       success: true,
       count: list.length,
+      reconciled: pbInvoicesReconciled,
       invoices: list
     });
   } catch (err: any) {
@@ -1352,8 +1609,8 @@ app.get("/api/invoices/store-identity", (req, res) => {
 });
 
 // 4. API: Detail 1 Invoice
-app.get("/api/invoices/:id", (req, res) => {
-  const found = serverInvoices.find(inv => inv.id === req.params.id);
+app.get("/api/invoices/:id", async (req, res) => {
+  const found = await findServerInvoiceWithFallback(req.params.id);
   if (!found) {
     res.status(404).json({ success: false, error: "Dokumen invoice tidak ditemukan." });
     return;
@@ -1361,10 +1618,15 @@ app.get("/api/invoices/:id", (req, res) => {
   res.json({ success: true, invoice: found });
 });
 
-// 4. API: Buat Proforma Invoice atau Commercial Invoice Baru
+// 4. API: Buat Proforma Invoice atau Commercial Invoice Baru (atau sinkronisasi upsert by id)
 app.post("/api/invoices", async (req, res) => {
   try {
     const body = req.body || {};
+    if (isDummyInvoice(body)) {
+      res.status(400).json({ success: false, error: "Data contoh bawaan tidak dapat disimpan sebagai invoice." });
+      return;
+    }
+
     const docType: 'PROFORMA' | 'COMMERCIAL' = body.documentType === 'COMMERCIAL' ? 'COMMERCIAL' : 'PROFORMA';
     
     // Validasi judul pekerjaan & nama pelanggan
@@ -1380,32 +1642,52 @@ app.post("/api/invoices", async (req, res) => {
       return;
     }
 
-    // Generate atau gunakan document number yang tervalidasi
+    const incomingId = sanitizeSafeInvoiceId(body.id);
+    const existingByIdIndex = incomingId ? serverInvoices.findIndex(inv => inv.id === incomingId) : -1;
+    const isSyncUpsert = body.syncUpsert === true;
+
     let docNumber = sanitizeText(body.documentNumber);
     if (!docNumber) {
       docNumber = generateSequentialNumber(docType);
     }
 
-    // Cek duplikasi nomor dokumen resmi
-    const existingNum = serverInvoices.find(inv => inv.documentNumber === docNumber);
-    if (existingNum) {
-      docNumber = generateSequentialNumber(docType);
+    if (existingByIdIndex === -1) {
+      const existingNum = serverInvoices.find(inv => inv.documentNumber === docNumber);
+      if (existingNum && isSyncUpsert) {
+        if (Number(body.updatedAt || 0) <= Number(existingNum.updatedAt || 0)) {
+          res.status(200).json({
+            success: true,
+            message: `${docType === 'PROFORMA' ? 'Proforma Invoice' : 'Invoice Komersial'} sudah tercatat di server.`,
+            invoice: existingNum
+          });
+          return;
+        }
+      } else if (existingNum) {
+        docNumber = generateSequentialNumber(docType);
+      }
     }
 
     const taxRate = typeof body.taxRate === 'number' ? body.taxRate : 11;
     const dpPercent = typeof body.dpRequiredPercent === 'number' ? body.dpRequiredPercent : 50;
+    const incomingPayments: InvoicePaymentPayload[] = Array.isArray(body.payments) ? body.payments : [];
+    const incomingAmountPaid = typeof body.amountPaid === 'number' && Number.isFinite(body.amountPaid)
+      ? Math.max(0, Math.round(body.amountPaid))
+      : incomingPayments.reduce((sum, p) => sum + (Number(p?.amount) || 0), 0);
     
     // Sanitasi item & kalkulasi matematis
-    const financials = calculateBackendInvoiceFinancials(body.items || [], taxRate, dpPercent, 0);
+    const financials = calculateBackendInvoiceFinancials(body.items || [], taxRate, dpPercent, incomingAmountPaid);
     const explicitDpAmount = typeof body.dpRequiredAmount === 'number' && Number.isFinite(body.dpRequiredAmount)
       ? Math.max(0, Math.min(financials.grandTotal, Math.round(body.dpRequiredAmount)))
       : undefined;
 
     const now = Date.now();
     const issueDate = sanitizeText(body.issueDate) || new Date().toISOString().slice(0, 10);
+    const resolvedBalanceDue = typeof body.balanceDue === 'number' && Number.isFinite(body.balanceDue)
+      ? Math.max(0, Math.round(body.balanceDue))
+      : financials.balanceDue;
 
     const newInvoice: ServerInvoice = {
-      id: `INV-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      id: incomingId || `INV-${now}-${Math.random().toString(36).substring(2, 6)}`,
       documentType: docType,
       documentNumber: docNumber,
       status: (body.status || 'ISSUED') as any,
@@ -1433,28 +1715,42 @@ app.post("/api/invoices", async (req, res) => {
       paymentSchedules: Array.isArray(body.paymentSchedules) ? body.paymentSchedules : undefined,
       dpRequiredPercent: financials.dpRequiredPercent,
       dpRequiredAmount: explicitDpAmount ?? financials.dpRequiredAmount,
-      amountPaid: 0,
-      balanceDue: financials.grandTotal,
-      payments: [],
+      amountPaid: financials.amountPaid,
+      balanceDue: resolvedBalanceDue,
+      payments: incomingPayments,
+      cancellation: body.cancellation || undefined,
       paymentTerms: body.paymentTerms ? sanitizeText(body.paymentTerms) : undefined,
       notes: body.notes ? sanitizeText(body.notes) : undefined,
       sourceProformaId: body.sourceProformaId ? sanitizeText(body.sourceProformaId) : undefined,
       sourceProformaNumber: body.sourceProformaNumber ? sanitizeText(body.sourceProformaNumber) : undefined,
+      convertedInvoiceId: body.convertedInvoiceId ? sanitizeText(body.convertedInvoiceId) : undefined,
+      convertedInvoiceNumber: body.convertedInvoiceNumber ? sanitizeText(body.convertedInvoiceNumber) : undefined,
+      terminStageId: body.terminStageId ? sanitizeText(body.terminStageId) : undefined,
+      terminStageName: body.terminStageName ? sanitizeText(body.terminStageName) : undefined,
+      terminStageNumber: typeof body.terminStageNumber === 'number' ? body.terminStageNumber : undefined,
+      terminPercentage: typeof body.terminPercentage === 'number' ? body.terminPercentage : undefined,
+      childInvoiceIds: Array.isArray(body.childInvoiceIds) ? body.childInvoiceIds : undefined,
+      childInvoiceNumbers: Array.isArray(body.childInvoiceNumbers) ? body.childInvoiceNumbers : undefined,
       referenceDescription: body.referenceDescription ? sanitizeText(body.referenceDescription) : undefined,
       contractTotalAmount: typeof body.contractTotalAmount === 'number' ? body.contractTotalAmount : undefined,
       bankAccounts: body.bankAccounts || undefined,
       issuedBy: sanitizeText(body.issuedBy || 'Administrator'),
       issuedByRole: sanitizeText(body.issuedByRole || 'ADMIN'),
-      createdAt: now,
-      updatedAt: now
+      createdAt: typeof body.createdAt === 'number' && Number.isFinite(body.createdAt) ? body.createdAt : now,
+      updatedAt: typeof body.updatedAt === 'number' && Number.isFinite(body.updatedAt) ? body.updatedAt : now
     };
 
-    serverInvoices.unshift(newInvoice);
+    if (existingByIdIndex >= 0) {
+      serverInvoices[existingByIdIndex] = newInvoice;
+    } else {
+      serverInvoices.unshift(newInvoice);
+    }
     await persistServerInvoicesToDisk();
+    void syncServerInvoiceToPb(newInvoice);
 
-    res.status(201).json({
+    res.status(existingByIdIndex >= 0 ? 200 : 201).json({
       success: true,
-      message: `${docType === 'PROFORMA' ? 'Proforma Invoice' : 'Invoice Komersial'} berhasil diterbitkan.`,
+      message: `${docType === 'PROFORMA' ? 'Proforma Invoice' : 'Invoice Komersial'} berhasil ${existingByIdIndex >= 0 ? 'diperbarui' : 'diterbitkan'}.`,
       invoice: newInvoice
     });
   } catch (err: any) {
@@ -1466,7 +1762,7 @@ app.post("/api/invoices", async (req, res) => {
 // Endpoint krusial yang menduplikasi rincian PI menjadi faktur resmi bernomor urut
 app.post("/api/invoices/:id/convert-to-final", async (req, res) => {
   try {
-    const proforma = serverInvoices.find(inv => inv.id === req.params.id);
+    const proforma = await findServerInvoiceWithFallback(req.params.id);
     if (!proforma) {
       res.status(404).json({ success: false, error: "Dokumen Proforma Invoice tidak ditemukan." });
       return;
@@ -1475,6 +1771,20 @@ app.post("/api/invoices/:id/convert-to-final", async (req, res) => {
     if (proforma.documentType !== 'PROFORMA') {
       res.status(400).json({ success: false, error: "Dokumen ini sudah merupakan Invoice Komersial." });
       return;
+    }
+
+    const requestedNewId = sanitizeSafeInvoiceId(req.body?.newInvoiceId);
+    if (requestedNewId) {
+      const alreadySynced = serverInvoices.find(inv => inv.id === requestedNewId);
+      if (alreadySynced) {
+        res.json({
+          success: true,
+          message: `Invoice Final ${alreadySynced.documentNumber} sudah tersimpan.`,
+          invoice: alreadySynced,
+          updatedProforma: proforma
+        });
+        return;
+      }
     }
 
     // Cek apakah ini konversi bertahap (TERMIN / DP)
@@ -1510,7 +1820,7 @@ app.post("/api/invoices/:id/convert-to-final", async (req, res) => {
 
     const now = Date.now();
     const todayStr = new Date().toISOString().slice(0, 10);
-    const newInvoiceId = `INV-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    const newInvoiceId = requestedNewId || `INV-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
     // Salin pembayaran DP dari Proforma ke Invoice Final agar tercatat rekonsiliasinya
     const copiedPayments = (proforma.payments || []).map(p => ({
@@ -1610,6 +1920,8 @@ app.post("/api/invoices/:id/convert-to-final", async (req, res) => {
     // Masukkan invoice baru ke daftar
     serverInvoices.unshift(commercialInvoice);
     await persistServerInvoicesToDisk();
+    void syncServerInvoiceToPb(commercialInvoice);
+    void syncServerInvoiceToPb(proforma);
 
     res.json({
       success: true,
@@ -1625,13 +1937,23 @@ app.post("/api/invoices/:id/convert-to-final", async (req, res) => {
 // 6. API: Catat Pembayaran Uang Muka (DP) atau Pelunasan Sisa Tagihan
 app.post("/api/invoices/:id/payments", async (req, res) => {
   try {
-    const invoice = serverInvoices.find(inv => inv.id === req.params.id);
+    const invoice = await findServerInvoiceWithFallback(req.params.id);
     if (!invoice) {
       res.status(404).json({ success: false, error: "Dokumen invoice tidak ditemukan." });
       return;
     }
 
-    const { amount, paymentType = 'DOWN_PAYMENT', paymentMethod = 'TRANSFER', referenceNumber, receivedBy, notes, paymentDate } = req.body || {};
+    const { amount, paymentType = 'DOWN_PAYMENT', paymentMethod = 'TRANSFER', referenceNumber, receivedBy, notes, paymentDate, paymentId } = req.body || {};
+    const cleanPayId = sanitizeSafeInvoiceId(paymentId);
+    if (cleanPayId && (invoice.payments || []).some(p => p.id === cleanPayId)) {
+      res.json({
+        success: true,
+        message: 'Pembayaran sudah tercatat.',
+        invoice,
+        payment: (invoice.payments || []).find(p => p.id === cleanPayId)
+      });
+      return;
+    }
     const payAmount = Math.max(0, Number(amount) || 0);
 
     if (payAmount <= 0) {
@@ -1648,7 +1970,7 @@ app.post("/api/invoices/:id/payments", async (req, res) => {
     }
 
     const newPayment: InvoicePaymentPayload = {
-      id: `PAY-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      id: cleanPayId || `PAY-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       invoiceId: invoice.id,
       paymentType: (paymentType || 'DOWN_PAYMENT') as any,
       paymentDate: sanitizeText(paymentDate) || new Date().toISOString().slice(0, 10),
@@ -1671,6 +1993,7 @@ app.post("/api/invoices/:id/payments", async (req, res) => {
     invoice.updatedAt = Date.now();
 
     await persistServerInvoicesToDisk();
+    void syncServerInvoiceToPb(invoice);
 
     res.json({
       success: true,
@@ -1686,7 +2009,7 @@ app.post("/api/invoices/:id/payments", async (req, res) => {
 // 7. API: Update Dokumen (Hanya untuk Draf / Proforma yang belum terkunci)
 app.put("/api/invoices/:id", async (req, res) => {
   try {
-    const invoice = serverInvoices.find(inv => inv.id === req.params.id);
+    const invoice = await findServerInvoiceWithFallback(req.params.id);
     if (!invoice) {
       res.status(404).json({ success: false, error: "Dokumen invoice tidak ditemukan." });
       return;
@@ -1756,6 +2079,7 @@ app.put("/api/invoices/:id", async (req, res) => {
     invoice.updatedAt = Date.now();
 
     await persistServerInvoicesToDisk();
+    void syncServerInvoiceToPb(invoice);
 
     res.json({
       success: true,
@@ -1770,13 +2094,18 @@ app.put("/api/invoices/:id", async (req, res) => {
 // 8. API: Hapus Dokumen (Mendukung penghapusan status apa pun termasuk Lunas / Paid oleh Developer)
 app.delete("/api/invoices/:id", async (req, res) => {
   try {
-    const idx = serverInvoices.findIndex(inv => inv.id === req.params.id);
+    let idx = serverInvoices.findIndex(inv => inv.id === req.params.id);
+    if (idx === -1 && adminConfigured()) {
+      await reconcileInvoicesWithPocketBase(true);
+      idx = serverInvoices.findIndex(inv => inv.id === req.params.id);
+    }
     if (idx === -1) {
       res.status(404).json({ success: false, error: "Dokumen tidak ditemukan." });
       return;
     }
 
     const target = serverInvoices[idx];
+    let updatedParent: ServerInvoice | undefined;
 
     // Jika yang dihapus adalah child invoice dari Proforma, perbarui parent Proforma di server
     const isChild = target.sourceProformaId || target.sourceProformaNumber;
@@ -1812,11 +2141,16 @@ app.delete("/api/invoices/:id", async (req, res) => {
         parent.balanceDue = Math.max(0, parent.grandTotal - parent.amountPaid);
         parent.status = parent.balanceDue === 0 && parent.grandTotal > 0 ? 'PAID' : (parent.amountPaid > 0 ? 'PARTIAL' : 'ISSUED');
         parent.updatedAt = Date.now();
+        updatedParent = parent;
       }
     }
 
     serverInvoices.splice(idx, 1);
     await persistServerInvoicesToDisk();
+    void deleteServerInvoiceFromPb(target.id);
+    if (updatedParent) {
+      void syncServerInvoiceToPb(updatedParent);
+    }
 
     res.json({ success: true, message: `Dokumen ${target.documentNumber} (${target.status}) berhasil dihapus.` });
   } catch (err: any) {
@@ -1827,7 +2161,7 @@ app.delete("/api/invoices/:id", async (req, res) => {
 // 8b. API: Pembatalan Dokumen (Proforma / Invoice Final dengan Credit Note)
 app.post("/api/invoices/:id/cancel", async (req, res) => {
   try {
-    const invoice = serverInvoices.find(inv => inv.id === req.params.id);
+    const invoice = await findServerInvoiceWithFallback(req.params.id);
     if (!invoice) {
       res.status(404).json({ success: false, error: "Dokumen tidak ditemukan." });
       return;
@@ -1838,6 +2172,7 @@ app.post("/api/invoices/:id/cancel", async (req, res) => {
     invoice.balanceDue = 0;
     invoice.cancellation = cancellation;
     invoice.updatedAt = Date.now();
+    let updatedParent: ServerInvoice | undefined;
 
     // Jika yang dibatalkan adalah child invoice dari Proforma, sesuaikan parent Proforma
     const isChild = invoice.sourceProformaId || invoice.sourceProformaNumber;
@@ -1870,10 +2205,15 @@ app.post("/api/invoices/:id/cancel", async (req, res) => {
         parent.balanceDue = Math.max(0, parent.grandTotal - parent.amountPaid);
         parent.status = parent.balanceDue === 0 && parent.grandTotal > 0 ? 'PAID' : (parent.amountPaid > 0 ? 'PARTIAL' : 'ISSUED');
         parent.updatedAt = Date.now();
+        updatedParent = parent;
       }
     }
 
     await persistServerInvoicesToDisk();
+    void syncServerInvoiceToPb(invoice);
+    if (updatedParent) {
+      void syncServerInvoiceToPb(updatedParent);
+    }
     res.json({ success: true, message: `Dokumen ${invoice.documentNumber} berhasil dibatalkan.`, invoice });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -2065,6 +2405,10 @@ async function setupVite() {
       .catch((err) => {
         console.warn('[PocketBase] Pemeriksaan akun sinkronisasi ditunda:', err?.message || err);
       });
+
+    // Rekonsiliasi dua arah invoice antara data/invoices_db.json dan PocketBase saat boot
+    // tanpa menghapus id record PocketBase secara otomatis (aman untuk DATA-PRESERVATION-V1).
+    void reconcileInvoicesWithPocketBase(true, process.env.PURGE_DUMMY_INVOICES_IN_PB === 'true');
   });
 }
 

@@ -13,7 +13,11 @@ import {
   getInvoicePaymentHistory,
   resolveStageSuffix,
   getProformaEffectivePaymentInfo,
-  stageNumberAliases
+  stageNumberAliases,
+  isDummyInvoice,
+  filterOutDummyInvoices,
+  mergeInvoiceLists,
+  getStoredInvoices
 } from '../src/utils/invoiceStorage';
 import type { Invoice, InvoiceCustomerInfo, InvoicePayment, InvoiceTerminSchedule } from '../src/types';
 
@@ -422,6 +426,133 @@ check('hapus dan pembatalan meng-unbill tahap: invoiceNumber jadwal ikut dibersi
 
 check('penilai lunas menolak placeholder balanceDue 0 milik DRAFT/CANCELLED', () => {
   assert.match(storageSrc(), /inv\.status === 'DRAFT' \|\| inv\.status === 'CANCELLED'\) return false/);
+});
+
+// L. Pencegahan data contoh/dummy menimpa data asli & pemulihan rekonsiliasi server
+const pbSrc = () => src('../src/backend/pocketbaseBackend.ts');
+const appSrc = () => src('../src/App.tsx');
+const serverSrc = () => src('../server.ts');
+
+check('isDummyInvoice mendeteksi ke-4 contoh bawaan dan meloloskan invoice nyata toko', () => {
+  const samplePiBnk = invoice({
+    id: 'pi-sample-1',
+    documentNumber: 'PI/BJP/2026/001',
+    documentType: 'PROFORMA',
+    customer: { name: 'PT. Bank Negara Katulistiwa (BNK)', address: 'Jakarta', phone: '021', email: 'procurement@bnk.co.id' },
+    items: [{ id: 'item-pi-term-1', itemName: 'Branding', quantity: 1, unit: 'paket', unitPrice: 1000, discountPercent: 0, discountAmount: 0, isTaxable: false, totalPrice: 1000 }],
+  });
+  const sampleInvBnkT1 = invoice({
+    id: 'inv-sample-t1',
+    documentNumber: 'INV/BJP/2026/001/T1',
+    sourceProformaNumber: '02/PO/BNK/XI/2026',
+    customer: { name: 'PT. Bank Negara Katulistiwa (BNK)', address: 'Jakarta', phone: '021', email: 'procurement@bnk.co.id' },
+    items: [{ id: 'item-stage-t1', itemName: 'Tahap 1', quantity: 1, unit: 'tahap', unitPrice: 500, discountPercent: 0, discountAmount: 0, isTaxable: false, totalPrice: 500 }],
+    payments: [payment('pay-conv-t1', 'inv-sample-t1', 500, '2026-11-01', 'TRF-BCA-998822')],
+  });
+  const sampleMaxAuto = invoice({
+    id: 'inv-sample-max',
+    documentNumber: 'INV/BJP/2026/0146',
+    customer: { name: 'Max Auto Custom Workshop', address: 'Surabaya', phone: '0811' },
+    items: [{ id: 'item-inv-1', itemName: 'Decal', quantity: 1, unit: 'set', unitPrice: 2000, discountPercent: 0, discountAmount: 0, isTaxable: false, totalPrice: 2000 }],
+    payments: [payment('pay-inv-146', 'inv-sample-max', 2000, '2026-11-02', 'MANDIRI-774411')],
+  });
+  const sampleBintang = invoice({
+    id: 'pi-sample-bintang',
+    documentNumber: 'PI/BJP/2026/002',
+    documentType: 'PROFORMA',
+    customer: { name: 'CV Bintang Abadi Transport', address: 'Sidoarjo', phone: '0812', email: 'logistik.bintangabadi@gmail.com' },
+    items: [{ id: 'item-pi-dp-1', itemName: 'Wrapping', quantity: 1, unit: 'unit', unitPrice: 3000, discountPercent: 0, discountAmount: 0, isTaxable: false, totalPrice: 3000 }],
+  });
+
+  assert.equal(isDummyInvoice(samplePiBnk), true);
+  assert.equal(isDummyInvoice(sampleInvBnkT1), true);
+  assert.equal(isDummyInvoice(sampleMaxAuto), true);
+  assert.equal(isDummyInvoice(sampleBintang), true);
+
+  assert.equal(isDummyInvoice(proforma()), false);
+  assert.equal(isDummyInvoice(fullSettlement()), false);
+  assert.equal(isDummyInvoice(terminInvoice(0, true)), false);
+});
+
+check('filterOutDummyInvoices & getStoredInvoices tidak pernah memunculkan data dummy saat kosong', () => {
+  const realPi = proforma();
+  const dummyBintang = invoice({
+    id: 'pi-dummy',
+    documentNumber: 'PI/BJP/2026/002',
+    documentType: 'PROFORMA',
+    customer: { name: 'CV Bintang Abadi Transport', address: '', phone: '', email: 'logistik.bintangabadi@gmail.com' },
+    items: [{ id: 'item-pi-dp-1', itemName: 'Wrapping', quantity: 1, unit: 'unit', unitPrice: 3000, discountPercent: 0, discountAmount: 0, isTaxable: false, totalPrice: 3000 }],
+  });
+
+  const filtered = filterOutDummyInvoices([realPi, dummyBintang]);
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].id, realPi.id);
+  assert.deepEqual(getStoredInvoices(), []);
+});
+
+check('mergeInvoiceLists memulihkan data dari dua sumber, menduplikasi berdasarkan ID/nomor, dan membuang dummy', () => {
+  const realFromPbOlder = invoice({
+    id: 'inv-real-1',
+    documentNumber: 'INV/BJP/2026/11/0010',
+    amountPaid: 100_000,
+    balanceDue: 400_000,
+    grandTotal: 500_000,
+    status: 'PARTIAL',
+    createdAt: 1000,
+    updatedAt: 1000,
+  });
+  const realFromDiskNewer = invoice({
+    id: 'inv-real-1',
+    documentNumber: 'INV/BJP/2026/11/0010',
+    amountPaid: 500_000,
+    balanceDue: 0,
+    grandTotal: 500_000,
+    status: 'PAID',
+    payments: [payment('p-disk-1', 'inv-real-1', 500_000, '2026-11-05', 'BCA-11')],
+    createdAt: 1000,
+    updatedAt: 2000,
+  });
+  const onlyInPb = invoice({
+    id: 'inv-pb-only',
+    documentNumber: 'INV/BJP/2026/11/0012',
+    createdAt: 3000,
+    updatedAt: 3000,
+  });
+  const onlyOnDisk = invoice({
+    id: 'pi-disk-only',
+    documentNumber: 'PI/BJP/2026/11/0009',
+    documentType: 'PROFORMA',
+    createdAt: 2000,
+    updatedAt: 2000,
+  });
+  const dummyEntry = invoice({
+    id: 'dummy-max',
+    documentNumber: 'INV/BJP/2026/0146',
+    customer: { name: 'Max Auto Custom Workshop', address: '', phone: '' },
+    items: [{ id: 'item-inv-1', itemName: 'Decal', quantity: 1, unit: 'set', unitPrice: 1000, discountPercent: 0, discountAmount: 0, isTaxable: false, totalPrice: 1000 }],
+    createdAt: 9999,
+    updatedAt: 9999,
+  });
+
+  const merged = mergeInvoiceLists([realFromPbOlder, onlyInPb, dummyEntry], [realFromDiskNewer, onlyOnDisk]);
+  assert.equal(merged.length, 3, 'Hanya 3 invoice nyata yang bertahan');
+  assert.deepEqual(merged.map(m => m.id), ['inv-pb-only', 'pi-disk-only', 'inv-real-1']);
+  const updatedReal1 = merged.find(m => m.id === 'inv-real-1');
+  assert.equal(updatedReal1?.status, 'PAID', 'Versi dengan updatedAt lebih baru harus menang');
+  assert.equal(updatedReal1?.amountPaid, 500_000);
+});
+
+check('penyimpanan, backend, layar invoice, dan server bebas penyemaian dummy & wajib rekonsiliasi dua arah', () => {
+  assert.equal(/generateSampleInvoices/.test(storageSrc()), false, 'invoiceStorage tidak boleh lagi menyemai data contoh bawaan');
+  assert.match(pbSrc(), /filterOutDummyInvoices\(/);
+  assert.match(pbSrc(), /if \(isDummyInvoice\(invoice\)\) return;/);
+  assert.match(appSrc(), /fetch\('\/api\/invoices',\s*\{\s*credentials:\s*'same-origin'\s*\}/);
+  assert.match(appSrc(), /filterOutDummyInvoices/);
+  assert.match(screenSrc(), /mergeInvoiceLists\(/);
+  assert.match(screenSrc(), /syncInvoiceToServerUpsert/);
+  assert.match(serverSrc(), /reconcileInvoicesWithPocketBase\(/);
+  assert.match(serverSrc(), /ensureInvoicesReconciledWithinTimeout\(/);
+  assert.match(serverSrc(), /!session \|\| !ADMIN_ROLES\.has\(session\.role\)/);
 });
 
 console.log(`\n${passed} kasus status termin & riwayat pembayaran lolos.`);

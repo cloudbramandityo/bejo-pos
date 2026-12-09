@@ -77,6 +77,8 @@
     -ApplySalesReconciliation    Implisit -ReconcileSales, lalu terapkan rencananya.
                                  Cadangan JSON seluruh record dibuat lebih dulu di
                                  <AppDir>\backups, dan hasilnya dibaca ulang.
+    -CleanDummyInvoices          Bersihkan contoh invoice dummy bawaan di PocketBase
+                                 setelah verifikasi data lama lulus (aman & dicadangkan).
     -SelfTest                   Uji pelindung data tanpa menyentuh service/DB VPS.
 
   Catatan keamanan:
@@ -127,6 +129,7 @@ param(
   [switch]$PurgePlaintextEnvBackups,
   [switch]$ReconcileSales,
   [switch]$ApplySalesReconciliation,
+  [switch]$CleanDummyInvoices,
   [switch]$SelfTest
 )
 
@@ -627,6 +630,98 @@ function Write-PbInventorySummary {
   foreach ($name in @($Inventory.Keys | Sort-Object)) { $counts[$name] = @($Inventory[$name]).Count }
   $json = @{ checkedAt = (Get-Date).ToUniversalTime().ToString('o'); counts = $counts } | ConvertTo-Json -Depth 10
   [System.IO.File]::WriteAllText($Path, $json, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Test-IsDummyInvoiceRecord {
+  param($Record)
+  if ($null -eq $Record) { return $false }
+  $src = if ($null -ne $Record.data) { $Record.data } else { $Record }
+  if ($null -eq $src -or $null -eq $src.customer) { return $false }
+  $custName = ([string]$src.customer.name).Trim()
+  $custEmail = ([string]$src.customer.email).Trim().ToLowerInvariant()
+  $firstItemId = ''
+  if ($null -ne $src.items -and @($src.items).Count -gt 0) {
+    $firstItemId = ([string]@($src.items)[0].id).Trim()
+  }
+  $firstPayId = ''
+  $firstPayRef = ''
+  if ($null -ne $src.payments -and @($src.payments).Count -gt 0) {
+    $p0 = @($src.payments)[0]
+    $firstPayId = ([string]$p0.id).Trim()
+    $firstPayRef = ([string]$p0.referenceNumber).Trim()
+  }
+  $sourcePi = ([string]$src.sourceProformaNumber).Trim()
+
+  if ($custName -eq 'PT. Bank Negara Katulistiwa (BNK)' -and (
+      $firstItemId -eq 'item-pi-term-1' -or
+      $sourcePi -eq '02/PO/BNK/XI/2026' -or
+      ($custEmail -eq 'procurement@bnk.co.id' -and $firstItemId -eq 'item-stage-t1') -or
+      $firstPayId -eq 'pay-conv-t1' -or
+      $firstPayRef -eq 'TRF-BCA-998822')) {
+    return $true
+  }
+  if ($custName -eq 'Max Auto Custom Workshop' -and (
+      $firstItemId -eq 'item-inv-1' -or
+      $firstPayId -eq 'pay-inv-146' -or
+      $firstPayRef -eq 'MANDIRI-774411')) {
+    return $true
+  }
+  if ($custName -eq 'CV Bintang Abadi Transport' -and (
+      $firstItemId -eq 'item-pi-dp-1' -or
+      $custEmail -eq 'logistik.bintangabadi@gmail.com')) {
+    return $true
+  }
+  return $false
+}
+
+function Invoke-ReconcileAndCleanInvoices {
+  param(
+    [string]$BaseUrl,
+    [string]$Token,
+    [string]$BackupDir,
+    [string]$DiskInvoicePath,
+    [bool]$RemoveDummyInPb
+  )
+  $headers = @{ Authorization = $Token }
+  $allRecords = [System.Collections.Generic.List[object]]::new()
+  $page = 1
+  do {
+    $resp = Invoke-RestMethod -Uri "$BaseUrl/api/collections/invoices/records?perPage=500&page=$page" -Headers $headers -TimeoutSec 30
+    if ($null -eq $resp.totalPages -or $null -eq $resp.items) { throw 'Daftar invoice di PocketBase tidak terbaca.' }
+    foreach ($item in $resp.items) { $allRecords.Add($item) }
+    $page++
+  } while ($page -le $resp.totalPages)
+
+  $dummyRows = @($allRecords | Where-Object { Test-IsDummyInvoiceRecord $_ })
+  $realRows = @($allRecords | Where-Object { -not (Test-IsDummyInvoiceRecord $_) })
+  $removed = 0
+
+  if ($RemoveDummyInPb -and $dummyRows.Count -gt 0) {
+    $backupFile = Join-Path $BackupDir 'removed-dummy-invoices.json'
+    $json = ConvertTo-Json -InputObject @($dummyRows) -Depth 15
+    [System.IO.File]::WriteAllText($backupFile, $json, [System.Text.UTF8Encoding]::new($false))
+    foreach ($d in $dummyRows) {
+      Invoke-RestMethod -Method Delete -Uri "$BaseUrl/api/collections/invoices/records/$([uri]::EscapeDataString([string]$d.id))" -Headers $headers -TimeoutSec 15 | Out-Null
+      $removed++
+    }
+  }
+
+  $diskRealCount = 0
+  if (Test-Path -LiteralPath $DiskInvoicePath) {
+    try {
+      $diskRaw = Get-Content -LiteralPath $DiskInvoicePath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($null -ne $diskRaw) {
+        $diskRealCount = @(@($diskRaw) | Where-Object { -not (Test-IsDummyInvoiceRecord $_) }).Count
+      }
+    } catch { }
+  }
+
+  return @{
+    RealInPb     = $realRows.Count
+    DummyInPb    = $dummyRows.Count
+    DummyRemoved = $removed
+    DiskReal     = $diskRealCount
+  }
 }
 
 function Assert-ProductionHealth {
@@ -2042,6 +2137,23 @@ try {
   Fail "Verifikasi data akhir gagal: $($_.Exception.Message) Cadangan: $($dataPreservation.Directory)"
 }
 
+$invoiceStatusSummary = 'tidak diperiksa'
+try {
+  $diskInvFile = Join-Path $AppDir 'data\invoices_db.json'
+  $invReport = Invoke-ReconcileAndCleanInvoices -BaseUrl $dataPreservation.BaseUrl -Token $dataPreservation.Token -BackupDir $dataPreservation.Directory -DiskInvoicePath $diskInvFile -RemoveDummyInPb ([bool]$CleanDummyInvoices)
+  if ($invReport.DummyRemoved -gt 0) {
+    $dummyBackupPath = Join-Path $dataPreservation.Directory 'removed-dummy-invoices.json'
+    Write-Ok "$($invReport.DummyRemoved) contoh invoice dummy dibersihkan dari PocketBase (cadangan: $dummyBackupPath)."
+  } elseif ($invReport.DummyInPb -gt 0) {
+    Write-Warn2 "$($invReport.DummyInPb) contoh invoice dummy masih tersimpan pasif di PocketBase (disembunyikan di UI). Jalankan deploy dengan -CleanDummyInvoices bila ingin menghapusnya dari database."
+  }
+  Write-Ok "Status invoice pasca-deploy: $($invReport.RealInPb) invoice nyata di PocketBase, $($invReport.DiskReal) di data\invoices_db.json."
+  $invoiceStatusSummary = "$($invReport.RealInPb) nyata PB / $($invReport.DiskReal) disk" + $(if ($invReport.DummyRemoved -gt 0) { ", $($invReport.DummyRemoved) dummy dibersihkan" } else { '' })
+} catch {
+  Write-Warn2 "Pemeriksaan ringkasan invoice pasca-deploy gagal: $($_.Exception.Message)"
+  $invoiceStatusSummary = "gagal: $($_.Exception.Message)"
+}
+
 # ------------------------------- rekonsiliasi nomor struk penjualan (opsional)
 # Satu sumber aturan tetap src/utils/salesReceiptReconciliation.ts +
 # scripts/reconcile-sales-receipts.mts. Langkah ini hanya menjalankan perintah
@@ -2176,6 +2288,7 @@ if ($SetDevPassword) { Write-Host '   Password DEVELOPER: disetel stabil (min 10
 if ($RotateDevPassword) { Write-Host "   Password DEVELOPER: dirotasi ($DevPasswordLength karakter, hash scrypt)" }
 if ($PurgePlaintextEnvBackups) { Write-Host "   Backup .env plain : $envBackupText" }
 if ($distBackup) { Write-Host "   Backup dist       : $distBackup" }
+Write-Host "   Invoice aktif     : $invoiceStatusSummary"
 if ($salesReconcileStatus -ne 'tidak diminta') { Write-Host "   Rekonsiliasi      : $salesReconcileStatus" }
 Write-Host "   Log aplikasi      : $AppDir\logs\stderr.log"
 Write-Host '==================================================================' -ForegroundColor DarkCyan

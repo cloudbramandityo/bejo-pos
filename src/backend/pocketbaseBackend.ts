@@ -67,6 +67,7 @@ import {
   DEFAULT_SPK_ORDERS
 } from '../utils/storage';
 import { sanitizeForDb } from '../utils/dbSanitize';
+import { isDummyInvoice, filterOutDummyInvoices } from '../utils/invoiceStorage';
 import { fixedAssetFromRecord, sortFixedAssets, type FixedAsset } from '../utils/fixedAssets';
 import { restoreFixedAssetToServer } from '../utils/fixedAssetClient';
 import {
@@ -2297,7 +2298,7 @@ export async function deletePrintingRejectCloud(rejectId: string): Promise<void>
 export function subscribeInvoices(callback: (invoices: Invoice[]) => void): () => void {
   return createSafeSubscription('invoices', OperationType.LIST, (onError) =>
     subscribeCollection('invoices', (items) => {
-      const list = items as Invoice[];
+      const list = filterOutDummyInvoices(items as Invoice[]);
       list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       callback(list);
     }, onError)
@@ -2305,6 +2306,7 @@ export function subscribeInvoices(callback: (invoices: Invoice[]) => void): () =
 }
 
 export async function saveInvoiceCloud(invoice: Invoice): Promise<void> {
+  if (isDummyInvoice(invoice)) return;
   const safeDocId = toStoredDocId(invoice.id);
   return safeCloudWrite(async () => {
     await upsertRecord('invoices', safeDocId, invoice as any);

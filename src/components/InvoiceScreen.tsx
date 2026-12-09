@@ -71,7 +71,9 @@ import {
   getInvoicePaymentHistory,
   resolveStageSuffix,
   stageNumberAliases,
-  getProformaEffectivePaymentInfo
+  getProformaEffectivePaymentInfo,
+  filterOutDummyInvoices,
+  mergeInvoiceLists
 } from '../utils/invoiceStorage';
 import {
   identityEquals,
@@ -211,19 +213,51 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
     setTimeout(() => setToastMessage(null), 3500);
   };
 
+  // Baca daftar invoice dari server API (mengembalikan null bila gagal dihubungi/belum login)
+  const fetchServerInvoicesSafe = async (): Promise<Invoice[] | null> => {
+    try {
+      const res = await fetch('/api/invoices', { credentials: 'same-origin' });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!Array.isArray(data?.invoices)) return null;
+      return filterOutDummyInvoices<Invoice>(data.invoices as Invoice[]);
+    } catch {
+      return null;
+    }
+  };
+
+  const syncInvoiceToServerUpsert = async (inv: Invoice): Promise<void> => {
+    try {
+      await fetch('/api/invoices', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...inv, syncUpsert: true })
+      });
+    } catch {
+      // Abaikan gangguan jaringan sementara
+    }
+  };
+
   // Sync with Backend Server API (Dual-Storage Fallback: API + LocalStorage)
   const fetchInvoicesFromBackend = async () => {
-    try {
-      const res = await fetch('/api/invoices');
-      if (res.ok) {
-        const data = await res.json();
-        if (data.invoices && Array.isArray(data.invoices) && data.invoices.length > 0) {
-          setInvoices(data.invoices);
-          saveStoredInvoices(data.invoices);
+    const serverList = await fetchServerInvoicesSafe();
+    if (serverList === null) return;
+
+    const localReal = filterOutDummyInvoices(getStoredInvoices());
+    const merged = mergeInvoiceLists(serverList, localReal);
+    if (merged.length > 0) {
+      setInvoices(merged);
+      saveStoredInvoices(merged);
+      const serverIds = new Set(serverList.map(s => s.id));
+      merged.forEach(inv => {
+        if (!serverIds.has(inv.id)) {
+          void syncInvoiceToServerUpsert(inv);
         }
-      }
-    } catch {
-      // Graceful offline fallback to LocalStorage
+        if (serverIds.has(inv.id) && !localReal.some(l => l.id === inv.id)) {
+          saveInvoiceCloud(inv).catch(console.warn);
+        }
+      });
     }
   };
 
@@ -236,24 +270,43 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
     fetchInvoicesFromBackend();
     fetchIdentityFromBackend();
 
-    // 1. Real-time Cloud Sync via PocketBase PocketBase subscriptions
+    // 1. Real-time Cloud Sync via PocketBase subscriptions
     let hasReceivedCloudSnapshot = false;
-    const unsubInvoices = subscribeInvoices((cloudInvoices) => {
+    const unsubInvoices = subscribeInvoices(async (cloudInvoices) => {
       if (cloudInvoices && Array.isArray(cloudInvoices)) {
-        if (cloudInvoices.length > 0) {
+        const cleanCloud = filterOutDummyInvoices(cloudInvoices);
+        if (cleanCloud.length > 0) {
           hasReceivedCloudSnapshot = true;
-          setInvoices(cloudInvoices);
-          saveStoredInvoices(cloudInvoices);
+          setInvoices(cleanCloud);
+          saveStoredInvoices(cleanCloud);
         } else if (hasReceivedCloudSnapshot) {
-          setInvoices([]);
-          saveStoredInvoices([]);
-        } else {
-          // Inisialisasi awal jika koleksi cloud kosong: upload dokumen lokal yang ada
-          const local = getStoredInvoices();
-          if (local && local.length > 0) {
-            local.forEach(inv => saveInvoiceCloud(inv).catch(console.warn));
+          const serverList = await fetchServerInvoicesSafe();
+          if (serverList && serverList.length > 0) {
+            setInvoices(serverList);
+            saveStoredInvoices(serverList);
+          } else if (serverList !== null) {
+            setInvoices([]);
+            saveStoredInvoices([]);
           }
+        } else {
+          // Inisialisasi awal jika daftar cloud kosong: pulihkan dokumen nyata yang ada (bukan data contoh)
           hasReceivedCloudSnapshot = true;
+          const localReal = filterOutDummyInvoices(getStoredInvoices());
+          const serverList = await fetchServerInvoicesSafe();
+          const recovered = mergeInvoiceLists(serverList || [], localReal);
+          if (recovered.length > 0) {
+            setInvoices(recovered);
+            saveStoredInvoices(recovered);
+            recovered.forEach(inv => {
+              saveInvoiceCloud(inv).catch(console.warn);
+              if (!serverList || !serverList.some(s => s.id === inv.id)) {
+                void syncInvoiceToServerUpsert(inv);
+              }
+            });
+          } else {
+            setInvoices([]);
+            saveStoredInvoices([]);
+          }
         }
       }
     });
@@ -265,7 +318,7 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
     // 2. Cross-tab & local storage events
     const handleLocalInvoicesUpdated = (e: any) => {
       if (e?.detail) {
-        setInvoices(e.detail);
+        setInvoices(filterOutDummyInvoices(e.detail));
       }
     };
 
@@ -277,7 +330,7 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
       if (e.key === 'bejo_pos_invoices_v1' && e.newValue) {
         try {
           const parsed = JSON.parse(e.newValue);
-          setInvoices(parsed);
+          setInvoices(filterOutDummyInvoices(parsed));
         } catch {}
       }
       if (e.key === 'bejo_pos_invoice_store_identity_v1' && e.newValue) {
@@ -1064,13 +1117,15 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
       updateInvoicesState(updatedList);
       showToast('Dokumen invoice berhasil diperbarui.', 'success');
 
-      // Save to PocketBase Cloud PocketBase for instant cross-account sync
-      saveInvoiceCloud(updatedList.find(i => i.id === editingInvoiceId)!).catch(console.warn);
+      const editedInvoice = updatedList.find(i => i.id === editingInvoiceId)!;
+      // Save to PocketBase Cloud for instant cross-account sync
+      saveInvoiceCloud(editedInvoice).catch(console.warn);
 
       // Try syncing to server API
       try {
-        await fetch(`/api/invoices/${editingInvoiceId}`, {
+        const res = await fetch(`/api/invoices/${editingInvoiceId}`, {
           method: 'PUT',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             projectTitle: formProjectTitle,
@@ -1091,6 +1146,9 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
             contractTotalAmount: formContractTotalAmount > 0 ? formContractTotalAmount : undefined
           })
         });
+        if (!res.ok && res.status === 404) {
+          await syncInvoiceToServerUpsert(editedInvoice);
+        }
       } catch (err) {
         // Offline resilience
       }
@@ -1146,6 +1204,7 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
     try {
       await fetch('/api/invoices', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newInvoice)
       });
@@ -1276,7 +1335,10 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
     }
 
     try {
-      await fetch(`/api/invoices/${inv.id}`, { method: 'DELETE' });
+      await fetch(`/api/invoices/${inv.id}`, {
+        method: 'DELETE',
+        credentials: 'same-origin'
+      });
     } catch {
       // Offline resilience
     }
@@ -1556,15 +1618,18 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
 
     // Try posting to API
     try {
-      await fetch(`/api/invoices/${proforma.id}/convert-to-final`, {
+      const res = await fetch(`/api/invoices/${proforma.id}/convert-to-final`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          newInvoiceId,
           customInvoiceNumber: finalDocNumber,
           dueDate: conversionDueDate,
           stageSuffix: conversionStageSuffix,
           terminStageId: isStageBilling ? stage?.id : undefined,
           terminStageName: isStageBilling ? stage?.name : undefined,
+          terminStageNumber: isStageBilling ? commercialInvoice.terminStageNumber : undefined,
           terminPercentage: isStageBilling ? stage?.percentage : undefined,
           contractTotalAmount: proforma.grandTotal,
           referenceDescription: conversionReferenceDesc,
@@ -1572,6 +1637,12 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
           issuedByRole: currentUser?.role
         })
       });
+      if (!res.ok && res.status === 404) {
+        await syncInvoiceToServerUpsert(commercialInvoice);
+        if (updatedProforma) {
+          await syncInvoiceToServerUpsert(updatedProforma);
+        }
+      }
     } catch {
       // Offline fallback
     }
@@ -1725,10 +1796,12 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
 
     // Try posting to API
     try {
-      await fetch(`/api/invoices/${selectedInvoice.id}/payments`, {
+      const res = await fetch(`/api/invoices/${selectedInvoice.id}/payments`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          paymentId: newPayment.id,
           amount: payAmount,
           paymentType: payType,
           paymentMethod: payMethod,
@@ -1738,6 +1811,12 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
           paymentDate: todayStr
         })
       });
+      if (!res.ok && res.status === 404 && updatedInvoiceRecord) {
+        await syncInvoiceToServerUpsert(updatedInvoiceRecord);
+      }
+      if (updatedParentRecord) {
+        await syncInvoiceToServerUpsert(updatedParentRecord);
+      }
     } catch {
       // Offline fallback
     }
@@ -2005,11 +2084,18 @@ export const InvoiceScreen: React.FC<InvoiceScreenProps> = ({
 
     // Call backend API
     try {
-      await fetch(`/api/invoices/${cancellingInvoice.id}/cancel`, {
+      const res = await fetch(`/api/invoices/${cancellingInvoice.id}/cancel`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cancellation: cancellationInfo })
       });
+      if (!res.ok && res.status === 404) {
+        await syncInvoiceToServerUpsert(updatedInvoice);
+      }
+      if (parentUpdated) {
+        await syncInvoiceToServerUpsert(parentUpdated);
+      }
     } catch {
       // Offline fallback
     }

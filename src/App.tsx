@@ -61,7 +61,8 @@ import {
 import {
   getStoredInvoices,
   saveStoredInvoices,
-  getStoredInvoiceStoreIdentity
+  getStoredInvoiceStoreIdentity,
+  filterOutDummyInvoices
 } from './utils/invoiceStorage';
 import { applyStoreProfileToIdentity, identityEquals, incomingIdentityWins } from './utils/invoiceStoreIdentityRules';
 import {
@@ -1174,10 +1175,40 @@ export default function App() {
     });
 
     // 21. Subscribe Invoices (Real-time cloud sync for sales reporting)
-    const unsubInvoices = subscribeInvoices((cloudInvoices) => {
+    const unsubInvoices = subscribeInvoices(async (cloudInvoices) => {
       if (Array.isArray(cloudInvoices)) {
-        setInvoices(cloudInvoices);
-        saveStoredInvoices(cloudInvoices);
+        const cleanCloud = filterOutDummyInvoices(cloudInvoices);
+        if (cleanCloud.length > 0) {
+          setInvoices(cleanCloud);
+          saveStoredInvoices(cleanCloud);
+          return;
+        }
+        try {
+          const res = await fetch('/api/invoices', { credentials: 'same-origin' });
+          if (res.ok) {
+            const data = await res.json();
+            const cleanServer = filterOutDummyInvoices<Invoice>(Array.isArray(data?.invoices) ? (data.invoices as Invoice[]) : []);
+            if (cleanServer.length > 0) {
+              setInvoices(cleanServer);
+              saveStoredInvoices(cleanServer);
+              return;
+            }
+          } else {
+            const localReal = filterOutDummyInvoices(getStoredInvoices());
+            if (localReal.length > 0) {
+              setInvoices(localReal);
+              return;
+            }
+          }
+        } catch {
+          const localReal = filterOutDummyInvoices(getStoredInvoices());
+          if (localReal.length > 0) {
+            setInvoices(localReal);
+            return;
+          }
+        }
+        setInvoices([]);
+        saveStoredInvoices([]);
       }
     });
 

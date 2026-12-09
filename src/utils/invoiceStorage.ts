@@ -371,28 +371,143 @@ export function saveStoredInvoiceStoreIdentity(identity: InvoiceStoreIdentity): 
 }
 
 /**
- * Helper: Identifikasi dummy invoice (Protokol clean sheet dinonaktifkan)
+ * Mengidentifikasi 4 contoh invoice bawaan (PT. Bank Negara Katulistiwa, Max Auto,
+ * CV Bintang Abadi) yang sebelumnya otomatis disisipkan saat penyimpanan kosong.
  */
-export function isDummyInvoice(_inv: any): boolean {
+export function isDummyInvoice(inv: any): boolean {
+  if (!inv || typeof inv !== 'object') return false;
+  const customerName = String(inv.customer?.name || '').trim();
+  const customerEmail = String(inv.customer?.email || '').trim().toLowerCase();
+  const firstItemId = String(inv.items?.[0]?.id || '').trim();
+  const firstPayId = String(inv.payments?.[0]?.id || '').trim();
+  const firstPayRef = String(inv.payments?.[0]?.referenceNumber || '').trim();
+  const sourcePi = String(inv.sourceProformaNumber || '').trim();
+
+  if (
+    customerName === 'PT. Bank Negara Katulistiwa (BNK)' &&
+    (firstItemId === 'item-pi-term-1' ||
+      sourcePi === '02/PO/BNK/XI/2026' ||
+      (customerEmail === 'procurement@bnk.co.id' && firstItemId === 'item-stage-t1') ||
+      firstPayId === 'pay-conv-t1' ||
+      firstPayRef === 'TRF-BCA-998822')
+  ) {
+    return true;
+  }
+
+  if (
+    customerName === 'Max Auto Custom Workshop' &&
+    (firstItemId === 'item-inv-1' || firstPayId === 'pay-inv-146' || firstPayRef === 'MANDIRI-774411')
+  ) {
+    return true;
+  }
+
+  if (
+    customerName === 'CV Bintang Abadi Transport' &&
+    (firstItemId === 'item-pi-dp-1' || customerEmail === 'logistik.bintangabadi@gmail.com')
+  ) {
+    return true;
+  }
+
   return false;
 }
 
 /**
- * Mendapatkan Daftar Invoice dari LocalStorage tanpa pemfilteran paksa clean sheet
+ * Buang data contoh bawaan dari daftar invoice sambil mempertahankan seluruh
+ * invoice nyata milik toko.
+ */
+export function filterOutDummyInvoices<T>(list: T[]): T[] {
+  if (!Array.isArray(list)) return [];
+  return list.filter((inv) => Boolean(inv) && typeof inv === 'object' && !isDummyInvoice(inv));
+}
+
+function invoiceScore(inv: any): { updatedAt: number; paymentsCount: number; amountPaid: number } {
+  return {
+    updatedAt: Number(inv?.updatedAt || 0),
+    paymentsCount: Array.isArray(inv?.payments) ? inv.payments.length : 0,
+    amountPaid: Number(inv?.amountPaid || 0),
+  };
+}
+
+function pickPreferredInvoice(current: Invoice, candidate: Invoice): Invoice {
+  const cur = invoiceScore(current);
+  const cand = invoiceScore(candidate);
+  if (cand.updatedAt !== cur.updatedAt) {
+    return cand.updatedAt > cur.updatedAt ? candidate : current;
+  }
+  if (cand.paymentsCount !== cur.paymentsCount) {
+    return cand.paymentsCount > cur.paymentsCount ? candidate : current;
+  }
+  if (cand.amountPaid !== cur.amountPaid) {
+    return cand.amountPaid > cur.amountPaid ? candidate : current;
+  }
+  return current;
+}
+
+/**
+ * Gabungkan daftar invoice dari dua sumber penyimpanan (mis. server file & cloud)
+ * tanpa kehilangan data nyata dan tanpa mengikutsertakan data contoh bawaan.
+ */
+export function mergeInvoiceLists(primary: Invoice[], secondary: Invoice[]): Invoice[] {
+  const byId = new Map<string, Invoice>();
+  const docKeyToId = new Map<string, string>();
+
+  const accept = (raw: Invoice) => {
+    if (!raw || typeof raw !== 'object' || isDummyInvoice(raw)) return;
+    const id = String(raw.id || '').trim();
+    const docNum = String(raw.documentNumber || '').trim().toUpperCase();
+    if (!id && !docNum) return;
+
+    const docType = String(raw.documentType || 'COMMERCIAL').toUpperCase();
+    const docKey = docNum ? `${docType}:${docNum}` : '';
+
+    if (id && byId.has(id)) {
+      const winner = pickPreferredInvoice(byId.get(id)!, raw);
+      byId.set(id, winner);
+      if (docKey) docKeyToId.set(docKey, id);
+      return;
+    }
+
+    if (docKey && docKeyToId.has(docKey)) {
+      const existingId = docKeyToId.get(docKey)!;
+      const existing = byId.get(existingId);
+      if (existing) {
+        const winner = pickPreferredInvoice(existing, raw);
+        byId.set(existingId, winner === existing ? existing : { ...winner, id: existingId });
+        return;
+      }
+    }
+
+    const effectiveId = id || docKey;
+    byId.set(effectiveId, { ...raw, id: effectiveId });
+    if (docKey) docKeyToId.set(docKey, effectiveId);
+  };
+
+  for (const inv of filterOutDummyInvoices(primary || [])) accept(inv);
+  for (const inv of filterOutDummyInvoices(secondary || [])) accept(inv);
+
+  return Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+/**
+ * Mendapatkan Daftar Invoice dari penyimpanan perangkat ini tanpa menyisipkan
+ * data contoh bawaan yang dapat menimpa invoice asli.
  */
 export function getStoredInvoices(): Invoice[] {
+  if (typeof localStorage === 'undefined') return [];
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.INVOICES);
     if (raw === null) {
-      const initial = generateSampleInvoices();
-      saveStoredInvoices(initial);
-      return initial;
+      return [];
     }
     const parsed: Invoice[] = JSON.parse(raw);
     if (!Array.isArray(parsed)) {
       return [];
     }
-    return parsed;
+    const nonDummy = filterOutDummyInvoices(parsed);
+    if (nonDummy.length !== parsed.length) {
+      saveStoredInvoices(nonDummy);
+    }
+    return nonDummy;
   } catch (err) {
     console.error('Error reading invoices from storage:', err);
     return [];
@@ -400,11 +515,11 @@ export function getStoredInvoices(): Invoice[] {
 }
 
 /**
- * Menyimpan Daftar Invoice ke LocalStorage (seluruh dokumen tersimpan secara presisi)
+ * Menyimpan Daftar Invoice ke penyimpanan perangkat ini (data contoh bawaan otomatis disaring).
  */
 export function saveStoredInvoices(invoices: Invoice[]): void {
   try {
-    const list = Array.isArray(invoices) ? invoices : [];
+    const list = filterOutDummyInvoices(Array.isArray(invoices) ? invoices : []);
     localStorage.setItem(STORAGE_KEYS.INVOICES, JSON.stringify(list));
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('bejo_invoices_updated', { detail: list }));
@@ -419,334 +534,6 @@ export function saveStoredInvoices(invoices: Invoice[]): void {
  */
 export function clearAllStoredInvoices(): void {
   // Protokol clean sheet dinonaktifkan sesuai permintaan pengguna.
-}
-
-/**
- * Data sampel awal untuk ilustrasi Proforma Invoice & Invoice Final jika data kosong
- */
-function generateSampleInvoices(): Invoice[] {
-  const identity = DEFAULT_INVOICE_STORE_IDENTITY;
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const dateStr = now.toISOString().slice(0, 10);
-  
-  // 1. Proforma Invoice dengan Skema Termin (3 Tahap: 30%, 30%, 40% dari Total Rp 18.345.142)
-  const piTerminId = `PI-${Date.now()}-0007`;
-  const piTerminNumber = `PI/BJP/${year}/${month}/0007`;
-  const t1InvoiceId = `INV-${Date.now()}-0007-T1`;
-  const t1InvoiceNumber = `INV/BJP/${year}/${month}/0007/T1`;
-
-  const piTerminItems: InvoiceItem[] = [
-    {
-      id: 'item-pi-term-1',
-      itemName: 'Pekerjaan Stiker Cutting SAICHOLITE & Jasa Pasang',
-      description: 'Stiker Cutting Reflective SAICHOLITE High-Grade, Rangka & Jasa Pemasangan Lapangan',
-      quantity: 1,
-      unit: 'paket',
-      unitPrice: 18345142,
-      discountPercent: 0,
-      discountAmount: 0,
-      isTaxable: false,
-      totalPrice: 18345142
-    }
-  ];
-
-  const piTerminSchedules: InvoiceTerminSchedule[] = [
-    {
-      id: 'sched-t1',
-      name: 'Termin 1',
-      percentage: 30,
-      amount: 5503543,
-      dueDate: dateStr,
-      notes: 'Pembayaran Termin 1 (30%) dari Total Kontrak',
-      isPaid: true,
-      status: 'Lunas',
-      invoiceNumber: t1InvoiceNumber
-    },
-    {
-      id: 'sched-t2',
-      name: 'Termin 2',
-      percentage: 30,
-      amount: 5503543,
-      dueDate: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
-      notes: 'Termin 2 30% saat progres fisik mencapai 50%',
-      isPaid: false,
-      status: 'Belum'
-    },
-    {
-      id: 'sched-t3',
-      name: 'Termin 3',
-      percentage: 40,
-      amount: 7338056,
-      dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
-      notes: 'Termin 3 40% pelunasan setelah serah terima pekerjaan & uji fungsi',
-      isPaid: false,
-      status: 'Belum'
-    }
-  ];
-
-  const sampleProformaTermin: Invoice = {
-    id: piTerminId,
-    documentType: 'PROFORMA',
-    documentNumber: piTerminNumber,
-    status: 'PARTIAL',
-    sourceProformaNumber: '02/PO/BNK/XI/2026',
-    referenceDescription: 'Pekerjaan Stiker Cutting SAICHOLITE & Jasa Pasang',
-    projectTitle: 'Pekerjaan Stiker Cutting SAICHOLITE & Jasa Pasang',
-    issueDate: dateStr,
-    expiryDate: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
-    customer: {
-      name: 'PT. Bank Negara Katulistiwa (BNK)',
-      pic: 'Bpk. Hendro Wicaksono',
-      npwp: '01.234.567.8-012.000',
-      address: 'Kawasan Perkantoran Grand Central No. 45, Surabaya',
-      phone: '0812-3456-7890',
-      email: 'procurement@bnk.co.id'
-    },
-    items: piTerminItems,
-    subtotal: 18345142,
-    discountAmount: 0,
-    taxableBase: 18345142,
-    taxRate: 0,
-    taxAmount: 0,
-    grandTotal: 18345142,
-    paymentScheme: 'TERMIN',
-    paymentSchedules: piTerminSchedules,
-    dpRequiredPercent: 30,
-    dpRequiredAmount: 5503543,
-    amountPaid: 5503543,
-    balanceDue: 12841599,
-    childInvoiceIds: [t1InvoiceId],
-    childInvoiceNumbers: [t1InvoiceNumber],
-    payments: [],
-    paymentTerms: identity.defaultTerms,
-    bankAccounts: identity.bankAccounts,
-    issuedBy: 'Kak Syafira (Admin)',
-    issuedByRole: 'ADMIN',
-    createdAt: Date.now() - 86400000,
-    updatedAt: Date.now()
-  };
-
-  // 2. Invoice Komersial Hasil Konversi Termin 1 (Relasi ke PI/BJP/2026/10/0007)
-  const sampleTermin1Invoice: Invoice = {
-    id: t1InvoiceId,
-    documentType: 'COMMERCIAL',
-    documentNumber: t1InvoiceNumber,
-    status: 'PAID',
-    sourceProformaId: piTerminId,
-    sourceProformaNumber: piTerminNumber,
-    terminStageId: 'sched-t1',
-    terminStageName: 'Termin 1',
-    terminStageNumber: 1,
-    terminPercentage: 30,
-    contractTotalAmount: 18345142,
-    referenceDescription: 'Pembayaran Termin 1 (30%) dari Total Kontrak',
-    projectTitle: 'Pekerjaan Stiker Cutting SAICHOLITE & Jasa Pasang',
-    issueDate: dateStr,
-    dueDate: dateStr,
-    customer: {
-      name: 'PT. Bank Negara Katulistiwa (BNK)',
-      pic: 'Bpk. Hendro Wicaksono',
-      npwp: '01.234.567.8-012.000',
-      address: 'Kawasan Perkantoran Grand Central No. 45, Surabaya',
-      phone: '0812-3456-7890',
-      email: 'procurement@bnk.co.id'
-    },
-    items: [
-      {
-        id: 'item-stage-t1',
-        itemName: 'Pekerjaan Stiker Cutting SAICHOLITE & Jasa Pasang - Termin 1 (30%)',
-        description: `Berdasarkan Proforma Invoice ${piTerminNumber}. Nilai Total Kontrak: Rp 18.345.142`,
-        quantity: 1,
-        unit: 'tahap',
-        unitPrice: 5503543,
-        discountPercent: 0,
-        discountAmount: 0,
-        isTaxable: false,
-        totalPrice: 5503543
-      }
-    ],
-    subtotal: 5503543,
-    discountAmount: 0,
-    taxableBase: 5503543,
-    taxRate: 0,
-    taxAmount: 0,
-    grandTotal: 5503543,
-    paymentScheme: 'TERMIN',
-    paymentSchedules: piTerminSchedules,
-    amountPaid: 5503543,
-    balanceDue: 0,
-    payments: [
-      {
-        id: 'pay-conv-t1',
-        invoiceId: t1InvoiceId,
-        paymentType: 'DOWN_PAYMENT',
-        paymentDate: dateStr,
-        amount: 5503543,
-        paymentMethod: 'TRANSFER',
-        referenceNumber: 'TRF-BCA-998822',
-        receivedBy: 'Kak Syafira (Admin)',
-        notes: `Pembayaran Termin 1 (30%) dari Total Kontrak (Ditransfer dari PI ${piTerminNumber})`,
-        createdAt: Date.now() - 1800000
-      }
-    ],
-    paymentTerms: identity.defaultTerms,
-    bankAccounts: identity.bankAccounts,
-    issuedBy: 'Kak Syafira (Admin)',
-    issuedByRole: 'ADMIN',
-    createdAt: Date.now() - 3600000,
-    updatedAt: Date.now()
-  };
-
-  // 3. Invoice Komersial Independen Berikutnya (Global Running Number: 0146)
-  const sampleInvoice146: Invoice = {
-    id: `INV-${Date.now()}-0146`,
-    documentType: 'COMMERCIAL',
-    documentNumber: `INV/BJP/${year}/${month}/0146`,
-    status: 'PAID',
-    projectTitle: 'Pengadaan Bahan Stiker Wrapping Bengkel Modifikasi Max Auto',
-    issueDate: dateStr,
-    dueDate: dateStr,
-    customer: {
-      name: 'Max Auto Custom Workshop',
-      pic: 'Mas Deny Pratama',
-      npwp: '09.876.543.2-123.000',
-      address: 'Jl. Soekarno Hatta No. 88, Lowokwaru, Malang',
-      phone: '0812-8877-6655',
-      email: 'maxautocustom@gmail.com'
-    },
-    items: [
-      {
-        id: 'item-inv-1',
-        itemName: 'Stiker Oracal 651 Hitam Glossy (Roll 50 Meter)',
-        description: 'Lebar 1.26 meter x 50 meter, Made in Germany',
-        quantity: 2,
-        unit: 'roll',
-        unitPrice: 950000,
-        discountPercent: 5,
-        discountAmount: 95000,
-        isTaxable: true,
-        totalPrice: 1805000
-      },
-      {
-        id: 'item-inv-2',
-        itemName: 'Squeegee Felt Rakel Pemasang Stiker',
-        description: 'Rakel beludru premium anti baret',
-        quantity: 5,
-        unit: 'pcs',
-        unitPrice: 25000,
-        discountPercent: 0,
-        discountAmount: 0,
-        isTaxable: true,
-        totalPrice: 125000
-      }
-    ],
-    subtotal: 2025000,
-    discountAmount: 95000,
-    taxableBase: 1930000,
-    taxRate: 11,
-    taxAmount: 212300,
-    grandTotal: 2142300,
-    paymentScheme: 'FULL',
-    amountPaid: 2142300,
-    balanceDue: 0,
-    payments: [
-      {
-        id: 'pay-inv-146',
-        invoiceId: `INV-${Date.now()}-0146`,
-        paymentType: 'SETTLEMENT',
-        paymentDate: dateStr,
-        amount: 2142300,
-        paymentMethod: 'TRANSFER',
-        referenceNumber: 'MANDIRI-774411',
-        receivedBy: 'Kak Langgo (Developer)',
-        notes: 'Pelunasan transaksi pengadaan bahan stiker',
-        createdAt: Date.now() - 7200000
-      }
-    ],
-    paymentTerms: identity.defaultTerms,
-    bankAccounts: identity.bankAccounts,
-    issuedBy: 'Kak Langgo (Developer)',
-    issuedByRole: 'DEVELOPER',
-    createdAt: Date.now() - 7200000,
-    updatedAt: Date.now()
-  };
-
-  // 4. Proforma Invoice dengan Skema DP 2 Tahap (DP 40% & Pelunasan 60% dari Total Rp 10.000.000)
-  const piDpSchedules: InvoiceTerminSchedule[] = [
-    {
-      id: 'sched-dp-1',
-      name: 'Down Payment (DP 40%)',
-      percentage: 40,
-      amount: 4000000,
-      dueDate: dateStr,
-      notes: 'Uang Muka 40% sebelum produksi dimulai',
-      isPaid: false
-    },
-    {
-      id: 'sched-dp-2',
-      name: 'Pelunasan (60%)',
-      percentage: 60,
-      amount: 6000000,
-      dueDate: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
-      notes: 'Pelunasan 60% sebelum serah terima pekerjaan',
-      isPaid: false
-    }
-  ];
-
-  const sampleProformaDp: Invoice = {
-    id: `PI-${Date.now()}-0008`,
-    documentType: 'PROFORMA',
-    documentNumber: `PI/BJP/${year}/${month}/0008`,
-    status: 'ISSUED',
-    projectTitle: 'Branding Mobil Truk Box & Neon Box Kantor Cabang CV Bintang Abadi',
-    issueDate: dateStr,
-    expiryDate: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
-    customer: {
-      name: 'CV Bintang Abadi Transport',
-      pic: 'Bpk. Hendro Wicaksono',
-      npwp: '01.234.567.8-012.000',
-      address: 'Jl. Industri Raya Blok C-12, Kawasan Pergudangan, Malang',
-      phone: '0813-9876-5432',
-      email: 'logistik.bintangabadi@gmail.com'
-    },
-    items: [
-      {
-        id: 'item-pi-dp-1',
-        itemName: 'Branding Sticker Truk Box Full Wrapping (2 Unit)',
-        description: 'Bahan Ritrama + Laminasi UV Glossy, Resolusi Cetak 1200 DPI High-Definition',
-        quantity: 2,
-        unit: 'unit',
-        unitPrice: 5000000,
-        discountPercent: 0,
-        discountAmount: 0,
-        isTaxable: false,
-        totalPrice: 10000000
-      }
-    ],
-    subtotal: 10000000,
-    discountAmount: 0,
-    taxableBase: 10000000,
-    taxRate: 0,
-    taxAmount: 0,
-    grandTotal: 10000000,
-    paymentScheme: 'DP',
-    paymentSchedules: piDpSchedules,
-    dpRequiredPercent: 40,
-    dpRequiredAmount: 4000000,
-    amountPaid: 0,
-    balanceDue: 10000000,
-    payments: [],
-    paymentTerms: identity.defaultTerms,
-    bankAccounts: identity.bankAccounts,
-    issuedBy: 'Kak Syafira (Admin)',
-    issuedByRole: 'ADMIN',
-    createdAt: Date.now() - 14400000,
-    updatedAt: Date.now()
-  };
-
-  return [sampleProformaTermin, sampleTermin1Invoice, sampleInvoice146, sampleProformaDp];
 }
 
 const STAGE_BADGE_LUNAS = 'text-emerald-700 bg-emerald-100 font-bold';
